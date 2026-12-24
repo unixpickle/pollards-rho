@@ -42,7 +42,7 @@ $$E: y^2 = x^3 + x$$
 over $\mathbb{F}_p$ with $p = 17739870838780856231$ (64 bits, $p \equiv 3 \pmod 4$).
 For $p \equiv 3 \pmod 4$ this curve has trace $0$, so
 
-$$\#E(\mathbb{F}_p) = p + 1$$
+$$\left|E(\mathbb{F}_p)\right| = p + 1$$
 
 exactly. Since
 
