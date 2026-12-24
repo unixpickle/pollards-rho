@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math/bits"
 	"math/rand"
 	"os"
 	"time"
@@ -13,10 +14,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "generator:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("curve: y^2 = x^3 + x over F_p\n")
-	fmt.Printf("p = %d (%d bits, p%%4=%d)\n", P, 64, P%4)
-	fmt.Printf("q = %d (prime subgroup order, ~2^%d)\n", Q, 32)
-	fmt.Printf("cofactor k = (p+1)/q = %d\n", K)
+	fmt.Printf("curve: y^2 = x^3 + %dx + %d over F_p\n", A, B)
+	fmt.Printf("p = %d (%d bits, p%%4=%d)\n", P, bits.Len64(P), P%4)
+	fmt.Printf("|E(F_p)| = %d (trace %d, embedding degree %d)\n", N, Trace, EmbeddingDegree)
+	fmt.Printf("q = %d (prime subgroup order, ~2^%d)\n", Q, bits.Len64(Q)-1)
+	fmt.Printf("cofactor k = |E(F_p)|/q = %d\n", K)
 	fmt.Printf("G = %s\n\n", g)
 
 	// Secret: fixed for reproducibility (any value in [1, q-1] works).

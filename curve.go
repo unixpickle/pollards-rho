@@ -1,12 +1,15 @@
-// Package main implements Pollard's rho discrete-log algorithm on a
-// 64-bit-field elliptic curve whose (sub)group order is about 2^32.
+// Package main implements Pollard's rho discrete-log algorithm on an
+// ordinary elliptic curve whose (sub)group order is about 2^31.
 //
-// Curve: E: y^2 = x^3 + x  over F_p,  p = 17739870838780856231 (64 bits,
-// p ≡ 3 mod 4). For p ≡ 3 (mod 4) this curve is supersingular with trace
-// 0, i.e. #E(F_p) = p+1 exactly. p+1 = 4301493528 * q with
-// q = 4124118919 a 32-bit prime, so multiplying any point by the cofactor
-// k = (p+1)/q lands in the unique subgroup of prime order q. That subgroup
-// is where the discrete log is solved; rho needs O(sqrt(q)) ~ 2^16 steps.
+// Curve: E: y^2 = x^3 + x + 9 over F_p, p = 1099511627791 (41 bits,
+// p ≡ 3 mod 4). The trace is T = 1438865 != 0, so the curve is ordinary
+// (not supersingular): |E(F_p)| = p+1-T = 1099510188927 = 471 * q with
+// q = 2334416537 a prime. The embedding degree of q is 1167208268, so a
+// pairing does not reduce the discrete log to a multiplicative group over
+// a small extension field, and Pollard's rho (O(sqrt(q)) steps) is the
+// appropriate generic attack. Multiplying any point by the cofactor
+// k = 471 lands in the unique subgroup of prime order q, where the
+// discrete log is solved.
 //
 // Field arithmetic uses native uint64 only: products fit in 128 bits and
 // are reduced with math/bits (Mul64 + Div64).
@@ -20,11 +23,14 @@ import (
 
 // Curve parameters.
 const (
-	P = uint64(17739870838780856231) // field prime, 64 bits, P%4 == 3
-	A = uint64(1)                     // y^2 = x^3 + A*x
-	B = uint64(0)
-	Q = uint64(4124118919)  // prime order of the subgroup used for the DLP
-	K = uint64(4301493528)  // cofactor: (P+1)/Q
+	P                     = uint64(1099511627791) // field prime, 41 bits, P%4 == 3
+	A                     = uint64(1)             // y^2 = x^3 + A*x + B
+	B                     = uint64(9)
+	N                     = uint64(1099510188927) // group order |E(F_p)| = P+1-Trace
+	Trace           int64 = 1438865               // trace of Frobenius; nonzero => ordinary
+	Q                     = uint64(2334416537)    // prime order of the subgroup used for the DLP
+	K                     = uint64(471)           // cofactor: N/Q
+	EmbeddingDegree       = uint64(1167208268)    // order of P modulo Q
 )
 
 // ---------- field arithmetic modulo m (m fits in uint64) ----------
@@ -113,7 +119,7 @@ func (p Point) OnCurve() bool {
 	if p.Inf {
 		return true
 	}
-	return sqP(p.Y) == addP(mulP(sqP(p.X), p.X), mulP(A, p.X))
+	return sqP(p.Y) == addP(addP(mulP(sqP(p.X), p.X), mulP(A, p.X)), B)
 }
 
 // Add returns p+q in affine coordinates (one modular inverse).
@@ -141,8 +147,8 @@ func Add(p, q Point) Point {
 // jPoint represents (X/Z^2, Y/Z^3); Z == 0 is the identity.
 type jPoint struct{ X, Y, Z uint64 }
 
-// jDouble doubles a Jacobian point. For a general curve the alpha term is
-// 3*X^2 + a*Z^4; here a == 1 so it is 3*X^2 + Z^4 (Z^4 = delta^2).
+// jDouble doubles a Jacobian point. The alpha term is 3*X^2 + a*Z^4
+// (Z^4 = delta^2), with a = A for the curve y^2 = x^3 + A*x + B.
 func jDouble(p jPoint) jPoint {
 	if p.Inf() || p.Y == 0 {
 		return jPoint{}
@@ -150,7 +156,7 @@ func jDouble(p jPoint) jPoint {
 	delta := sqP(p.Z)
 	gamma := sqP(p.Y)
 	beta := mulP(p.X, gamma)
-	alpha := addP(mulP(uint64(3), sqP(p.X)), sqP(delta))
+	alpha := addP(mulP(uint64(3), sqP(p.X)), mulP(A, sqP(delta)))
 	x3 := subP(sqP(alpha), mulP(uint64(8), beta))
 	y3 := subP(mulP(alpha, subP(mulP(uint64(4), beta), x3)), mulP(uint64(8), sqP(gamma)))
 	return jPoint{X: x3, Y: y3, Z: mulP(uint64(2), mulP(p.Y, p.Z))}
@@ -220,7 +226,7 @@ func ScalarMul(k uint64, p Point) Point {
 // rhs^((p+1)/4).
 func findPoint(start uint64) (Point, error) {
 	for x := start; ; x++ {
-		rhs := addP(mulP(sqP(x), x), mulP(A, x))
+		rhs := addP(addP(mulP(sqP(x), x), mulP(A, x)), B)
 		y := powMod(rhs, (P+1)/4, P)
 		if sqP(y) == rhs {
 			return Point{X: x, Y: y}, nil
@@ -229,9 +235,10 @@ func findPoint(start uint64) (Point, error) {
 }
 
 // Generator returns a generator of the order-Q subgroup: k*P0 for a base
-// point P0, verified to have order exactly Q (Q prime, G != O, Q*G == O).
-// Points of small order (e.g. the order-4 point at x=1) are skipped: their
-// cofactor multiple is the identity.
+// point P0, verified to have order exactly Q (Q prime, G != O, Q*G == O,
+// and N*P0 == O for the claimed group order N).
+// Base points of small order are skipped: their cofactor multiple is the
+// identity.
 func Generator() (Point, error) {
 	for start := uint64(1); ; {
 		base, err := findPoint(start)
@@ -249,9 +256,9 @@ func Generator() (Point, error) {
 		if !ScalarMul(Q, g).Inf {
 			return identity(), errors.New("Q*G != O: expected order Q")
 		}
-		if !ScalarMul(P+1, base).Inf {
-			// Sanity check on the supersingular trace-0 claim (#E = P+1).
-			return identity(), errors.New("(P+1)*P0 != O: #E != P+1?")
+		if !ScalarMul(N, base).Inf {
+			// Sanity check on the claimed group order.
+			return identity(), errors.New("N*P0 != O: wrong group order?")
 		}
 		return g, nil
 	}

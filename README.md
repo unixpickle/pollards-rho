@@ -2,7 +2,7 @@
 
 A small, dependency-free Go implementation of Pollard's rho method for
 solving the discrete logarithm problem on an elliptic curve, demonstrated
-on a prime-order subgroup of order about $2^{32}$.
+on a prime-order subgroup of order about $2^{31}$.
 
 ## What it does
 
@@ -12,17 +12,18 @@ Pollard's rho and verifies it by checking $x \cdot G == Q$.
 
 ```
 $ go run .
-curve: y^2 = x^3 + x over F_p
-p = 17739870838780856231 (64 bits, p%4=3)
-q = 4124118919 (prime subgroup order, ~2^32)
-cofactor k = (p+1)/q = 4301493528
-G = (593075540681227997, 3229545847742101843)
+curve: y^2 = x^3 + 1x + 9 over F_p
+p = 1099511627791 (41 bits, p%4=3)
+|E(F_p)| = 1099510188927 (trace 1438865, embedding degree 1167208268)
+q = 2334416537 (prime subgroup order, ~2^31)
+cofactor k = |E(F_p)|/q = 471
+G = (229790179828, 777927629953)
 
 secret x = 123456789
-target Q = x*G = (6710713617782392108, 16373342763509539749)
+target Q = x*G = (88734810363, 693890458373)
 
 Pollard's rho: recovered x = 123456789
-steps: 282492  elapsed: 1.169528084s
+steps: 90340  elapsed: 146.545959ms
 VERIFIED: x*G == Q
 ```
 
@@ -35,29 +36,35 @@ $ go run . anything
 
 ## The curve and subgroup
 
-The curve is the supersingular curve
+The curve is the ordinary curve
 
-$$E: y^2 = x^3 + x$$
+$$E: y^2 = x^3 + x + 9$$
 
-over $\mathbb{F}_p$ with $p = 17739870838780856231$ (64 bits, $p \equiv 3 \pmod 4$).
-For $p \equiv 3 \pmod 4$ this curve has trace $0$, so
+over $\mathbb{F}_p$ with $p = 1099511627791$ (41 bits, $p \equiv 3 \pmod 4$).
+Its trace is $T = 1438865 \neq 0$, so
 
-$$\left|E(\mathbb{F}_p)\right| = p + 1$$
+$$\left|E(\mathbb{F}_p)\right| = p + 1 - T = 1099510188927 = 471 \cdot 2334416537,$$
 
-exactly. Since
+where $q = 2334416537$ is prime. Multiplying any point by the cofactor
+$k = 471$ lands in the unique subgroup of prime order $q$. `Generator()`
+does this (skipping small-order base points, whose cofactor multiple is
+the identity) and sanity-checks that $G$ is on the curve, that
+$q \cdot G = \mathcal{O}$, and that $|E(\mathbb{F}_p)| \cdot P_0 = \mathcal{O}$.
 
-$$p + 1 = 4301493528 \cdot 4124118919,$$
+This curve is chosen so that Pollard's rho is actually needed. On a
+supersingular curve the discrete log can instead be moved with a pairing
+into a multiplicative group $\mathbb{F}_{p^k}^*$, where index-calculus
+attacks are subexponential. Here the trace is nonzero (so the curve is
+not supersingular) and the embedding degree of $q$ — the order of $p$
+modulo $q$ — is $1167208268$, so no pairing reduces the problem to a
+small extension field. (The trace is also not $1$, ruling out the
+anomalous-curve attack.) Pollard's rho is therefore the appropriate
+generic attack.
 
-with $q = 4124118919$ a 32-bit prime, multiplying any point by the
-cofactor $k = (p+1)/q$ lands in the unique subgroup of prime order $q$.
-`Generator()` does this (skipping small-order base points, whose cofactor
-multiple is the identity) and sanity-checks that $G$ is on the curve,
-that $q \cdot G = \mathcal{O}$, and that $(p+1) \cdot P_0 = \mathcal{O}$.
-
-The discrete log is solved in this subgroup of order $q \approx 2^{32}$,
+The discrete log is solved in this subgroup of order $q \approx 2^{31}$,
 so Pollard's rho needs $O(\sqrt{q}) \approx 2^{16}$ steps on average
-(the demo typically takes a few hundred thousand steps and about a
-second on a laptop).
+(the demo typically takes a few tens of thousands of steps and well
+under a second on a laptop).
 
 ## How Pollard's rho works here
 
@@ -91,7 +98,9 @@ with a fresh starting point.
   costs one modular inverse, which is acceptable at this group size.
 - **Finding points:** for $p \equiv 3 \pmod 4$, a quadratic residue
   $r$ has a square root $r^{(p+1)/4}$, which `findPoint` uses to scan
-  for points on the curve.
+  for points on the curve. ($p \equiv 3 \pmod 4$ only enables this
+  square-root trick; it does not make a general $A, B$ curve
+  supersingular.)
 
 ## Files
 
