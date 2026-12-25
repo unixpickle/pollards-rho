@@ -2,24 +2,46 @@ import Foundation
 import Metal
 import MetalRhoCore
 
-func loadKernelSource() -> String {
-    if let url = Bundle.module.url(forResource: "Kernel.metal", withExtension: nil),
+func loadKernelSource(_ resource: String) -> String {
+    if let url = Bundle.module.url(forResource: "\(resource).metal", withExtension: nil),
        let s = try? String(contentsOf: url) {
         return s
     }
     for dir in [FileManager.default.currentDirectoryPath,
                 URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().path] {
-        let p = (dir as NSString).appendingPathComponent("Kernel.metal")
+        let p = (dir as NSString).appendingPathComponent("\(resource).metal")
         if let s = try? String(contentsOfFile: p) { return s }
     }
-    fatalError("Kernel.metal not found (Bundle.module or working directory)")
+    fatalError("\(resource).metal not found (Bundle.module or working directory)")
+}
+
+func loadMetalLibrary(_ device: MTLDevice, resource: String, sourceLoader: () -> String) -> MTLLibrary {
+    // Prefer the precompiled metallib (runtime JIT of the large walk
+    // kernel intermittently interrupts the compiler service); fall
+    // back to compiling the source.
+    if let url = Bundle.module.url(forResource: "\(resource).metallib", withExtension: nil),
+       let data = try? Data(contentsOf: url) {
+        var precompiled: MTLLibrary?
+        data.withUnsafeBytes { raw in
+            let dispatchData = DispatchData(bytes: raw)
+            precompiled = try? device.makeLibrary(data: dispatchData)
+        }
+        if let precompiled { return precompiled }
+    }
+    do {
+        return try device.makeLibrary(source: sourceLoader(), options: nil)
+    } catch {
+        fatalError("compiling \(resource).metal: \(error)")
+    }
 }
 
 final class GPU {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let library: MTLLibrary
+    let smallLibrary: MTLLibrary
     private var pipelines: [String: MTLComputePipelineState] = [:]
+    private var smallPipelines: [String: MTLComputePipelineState] = [:]
 
     init() {
         guard let dev = MTLCreateSystemDefaultDevice() else {
@@ -28,40 +50,33 @@ final class GPU {
         guard let q = dev.makeCommandQueue() else { fatalError("no command queue") }
         self.device = dev
         self.queue = q
-        // Prefer the precompiled metallib (runtime JIT of the large
-        // walk kernel intermittently interrupts the compiler service);
-        // fall back to compiling the source.
-        var precompiled: MTLLibrary?
-        if let url = Bundle.module.url(forResource: "Kernel.metallib", withExtension: nil),
-           let data = try? Data(contentsOf: url) {
-            data.withUnsafeBytes { raw in
-                let dispatchData = DispatchData(bytes: raw)
-                precompiled = try? dev.makeLibrary(data: dispatchData)
-            }
+        self.library = loadMetalLibrary(dev, resource: "Kernel") { loadKernelSource("Kernel") }
+        self.smallLibrary = loadMetalLibrary(dev, resource: "SmallKernel") { loadKernelSource("SmallKernel") }
+    }
+
+    private func makePipeline(_ name: String, library: MTLLibrary) -> MTLComputePipelineState {
+        guard let fn = library.makeFunction(name: name) else {
+            fatalError("kernel \(name) not found")
         }
-        if let precompiled {
-            self.library = precompiled
-        } else {
-            do {
-                self.library = try dev.makeLibrary(source: loadKernelSource(), options: nil)
-            } catch {
-                fatalError("compiling Kernel.metal: \(error)")
-            }
+        do {
+            return try device.makeComputePipelineState(function: fn)
+        } catch {
+            fatalError("pipeline \(name): \(error)")
         }
     }
 
     func pipeline(_ name: String) -> MTLComputePipelineState {
         if let p = pipelines[name] { return p }
-        guard let fn = library.makeFunction(name: name) else {
-            fatalError("kernel \(name) not found")
-        }
-        do {
-            let p = try device.makeComputePipelineState(function: fn)
-            pipelines[name] = p
-            return p
-        } catch {
-            fatalError("pipeline \(name): \(error)")
-        }
+        let p = makePipeline(name, library: library)
+        pipelines[name] = p
+        return p
+    }
+
+    func smallPipeline(_ name: String) -> MTLComputePipelineState {
+        if let p = smallPipelines[name] { return p }
+        let p = makePipeline(name, library: smallLibrary)
+        smallPipelines[name] = p
+        return p
     }
 
     func buffer(_ data: Data) -> MTLBuffer {
@@ -82,10 +97,11 @@ final class GPU {
         return b
     }
 
-    func run(_ name: String, buffers: [MTLBuffer], args: [Any], threads: Int) {
+    func run(_ name: String, buffers: [MTLBuffer], args: [Any], threads: Int,
+             groupSize: Int? = nil, pipelineState: MTLComputePipelineState? = nil) {
         let cmd = queue.makeCommandBuffer()!
         let enc = cmd.makeComputeCommandEncoder()!
-        enc.setComputePipelineState(pipeline(name))
+        enc.setComputePipelineState(pipelineState ?? pipeline(name))
         for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i) }
         for (i, a) in args.enumerated() {
             switch a {
@@ -98,13 +114,20 @@ final class GPU {
             default: fatalError("unsupported kernel arg")
             }
         }
-        let maxThreads = pipeline(name).maxTotalThreadsPerThreadgroup
-        let group = maxThreads > 0 ? min(maxThreads, threads) : 32
+        let maxThreads = (pipelineState ?? pipeline(name)).maxTotalThreadsPerThreadgroup
+        let group = groupSize ?? (maxThreads > 0 ? min(maxThreads, threads) : 32)
+        precondition(threads % group == 0, "thread count \(threads) not a multiple of group \(group)")
         enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: group, height: 1, depth: 1))
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+    }
+
+    func runSmall(_ name: String, buffers: [MTLBuffer], args: [Any], threads: Int,
+                  groupSize: Int? = nil) {
+        run(name, buffers: buffers, args: args, threads: threads,
+            groupSize: groupSize, pipelineState: smallPipeline(name))
     }
 
 }
@@ -174,6 +197,38 @@ func gpuTestScalarMul(_ gpu: GPU) throws {
         let want = AffinePoint.scalarMul(k, g)
         if got != want {
             throw GPUError.mismatch("scalar mul \(k)*G: gpu=\(got) cpu=\(want)")
+        }
+    }
+}
+
+/// Test the GPU j_add_affine against the host generic JPoint.add on
+/// Jacobian (Z != 1) representations of a base point.
+func gpuTestAddAffine(_ gpu: GPU) throws {
+    let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
+    let secret: UInt64 = 987654321
+    let target = AffinePoint.scalarMul(secret, g)
+    let base = AffinePoint.scalarMul(0x123456789abcdef, g)
+    var pin: [UInt32] = [], qin: [UInt32] = []
+    for z: UInt64 in [1, 2, 3, 12345] {
+        let zFE = FE(z)
+        pin += FE.mul(base.x, FE.sq(zFE)).c
+        pin += FE.mul(base.y, FE.mul(FE.sq(zFE), zFE)).c
+        pin += zFE.c
+        qin += target.x.c
+        qin += target.y.c
+    }
+    let out = gpu.buffer(bytes: 4 * 11 * 4)
+    gpu.run("test_add_affine", buffers: [makeBuffer(gpu, pin), makeBuffer(gpu, qin), out],
+            args: [], threads: 4)
+    let ptr = out.contents().bindMemory(to: UInt32.self, capacity: out.length / 4)
+    for i in 0..<4 {
+        let got = AffinePoint(
+            x: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: i * 11), count: 5))),
+            y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: i * 11 + 5), count: 5))),
+            isInfinity: ptr[i * 11 + 10] != 0)
+        let want = AffinePoint.add(base, target)
+        if got != want {
+            throw GPUError.mismatch("add_affine z=\([1, 2, 3, 12345][i]): gpu=\(got) want=\(want)")
         }
     }
 }

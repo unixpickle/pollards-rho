@@ -103,6 +103,30 @@ public struct JPoint {
         return JPoint(x: x3, y: y3, z: z3)
     }
 
+    /// Add an affine point (z = 1), specialized from `add` with Z2 = 1:
+    /// u1 = X1, u2 = X2*Z1^2, s1 = Y1, s2 = Y2*Z1^3, z3 = 2*Z1*H.
+    public static func addAffine(_ p: JPoint, _ qx: FE, _ qy: FE) -> JPoint {
+        if p.isInfinity { return JPoint(x: qx, y: qy, z: .one) }
+        let z1z1 = FE.sq(p.z)
+        let u1 = p.x
+        let u2 = FE.mul(qx, z1z1)
+        let s1 = p.y
+        let s2 = FE.mul(FE.mul(qy, p.z), z1z1)
+        if u1 == u2 {
+            if s1 != s2 { return .identity }
+            return dbl(p)
+        }
+        let h = FE.sub(u2, u1)
+        let i = FE.sq(FE.mulSmall(h, 2))
+        let j = FE.mul(h, i)
+        let r = FE.mulSmall(FE.sub(s2, s1), 2)
+        let v = FE.mul(u1, i)
+        let x3 = FE.sub(FE.sub(FE.sq(r), j), FE.mulSmall(v, 2))
+        let y3 = FE.sub(FE.mul(r, FE.sub(v, x3)), FE.mulSmall(FE.mul(s1, j), 2))
+        let z3 = FE.mulSmall(FE.mul(p.z, h), 2)
+        return JPoint(x: x3, y: y3, z: z3)
+    }
+
     public func toAffine() -> AffinePoint {
         if isInfinity { return .infinity }
         let zinv = FE.inv(z)

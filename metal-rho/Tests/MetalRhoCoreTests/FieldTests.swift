@@ -51,6 +51,20 @@ final class CurveTests: XCTestCase {
                        AffinePoint.add(AffinePoint.scalarMul(a, g), AffinePoint.scalarMul(b, g)))
     }
 
+    func testAddAffineMatchesGeneric() {
+        let base = AffinePoint.scalarMul(UInt64(0x123456789abcdef), g)
+        let target = AffinePoint.scalarMul(UInt64(987654321), g)
+        for z: UInt64 in [1, 2, 3, 12345] {
+            let zFE = FE(z)
+            let p = JPoint(x: FE.mul(base.x, FE.sq(zFE)),
+                           y: FE.mul(base.y, FE.mul(FE.sq(zFE), zFE)), z: zFE)
+            XCTAssertEqual(JPoint.addAffine(p, target.x, target.y).toAffine(),
+                           JPoint.add(p, JPoint(x: target.x, y: target.y, z: .one)).toAffine())
+            XCTAssertEqual(JPoint.addAffine(p, target.x, target.y).toAffine(),
+                           AffinePoint.add(base, target))
+        }
+    }
+
     func testModN() {
         XCTAssertEqual(ModN.mul(ModN(hex: "fffffffffe820ef79baa"),
                                 ModN(hex: "fffffffffe820ef79baa")), .one)

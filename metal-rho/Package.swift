@@ -13,7 +13,8 @@ let package = Package(
             name: "metal-rho",
             dependencies: ["MetalRhoCore"],
             path: "Sources/metal-rho",
-            resources: [.copy("Kernel.metal"), .copy("Kernel.metallib")]
+            resources: [.copy("Kernel.metal"), .copy("Kernel.metallib"),
+                        .copy("SmallKernel.metal"), .copy("SmallKernel.metallib")]
         ),
         .testTarget(
             name: "MetalRhoCoreTests",

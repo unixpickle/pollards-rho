@@ -104,6 +104,8 @@ func runSelfTest() throws {
     print("GPU field arithmetic: PASS")
     try gpuTestScalarMul(gpu)
     print("GPU scalar multiplication: PASS")
+    try gpuTestAddAffine(gpu)
+    print("GPU add_affine: PASS")
 
     // Synthetic collision: a point with two representations must yield
     // the planted secret. (A real GPU collision needs ~sqrt(n) steps,
@@ -125,6 +127,36 @@ func runSelfTest() throws {
 let (flags, values) = parseArgs(CommandLine.arguments)
 if flags.contains("--help") || flags.contains("-h") {
     print(usage)
+    exit(0)
+}
+if flags.contains("--small") {
+    do {
+        let gpu = GPU()
+        print("device: \(gpu.device.name)")
+        try gpuTestSmallAddAffine(gpu)
+        print("GPU small add_affine: PASS")
+        try gpuTestSmallAddAffineJacobian(gpu)
+        print("GPU small add_affine (Jacobian): PASS")
+        try gpuTestSmallWalkInvariant(gpu)
+        print("GPU small walk invariant: PASS")
+        var config = SmallConfig()
+        if let v = values["--threads"] { config.threads = Int(v) ?? config.threads }
+        if let v = values["--steps"] { config.stepsPerLaunch = Int(v) ?? config.stepsPerLaunch }
+        if let v = values["--k"] { config.kBits = Int(v) ?? config.kBits }
+        if let v = values["--seed"] { config.seed = UInt64(v) ?? config.seed }
+        if flags.contains("--batch") {
+            config.useBatch = true
+            if let v = values["--group"] { config.groupSize = Int(v) ?? config.groupSize }
+        }
+        let secret: UInt64 = UInt64(values["--secret"] ?? "123456789") ?? 123456789
+        let t0 = Date()
+        let r = try runSmallRho(gpu: gpu, secret: secret, config: config)
+        print("small rho (\(config.useBatch ? "batch" : "single"), secret=\(secret)): found x=\(r.found) in \(r.steps) steps, \(r.launches) launches, \(r.dps) distinguished points, \(String(format: "%.3fs", Date().timeIntervalSince(t0)))")
+        precondition(r.found == secret, "wrong secret")
+    } catch {
+        fputs("SMALL FAILED: \(error)\n", stderr)
+        exit(1)
+    }
     exit(0)
 }
 if flags.contains("--selftest") {

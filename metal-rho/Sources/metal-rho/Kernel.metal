@@ -255,6 +255,31 @@ JPoint j_add(JPoint p, JPoint q) {
 
 JPoint j_from_affine(FE x, FE y) { return JPoint{ x, y, fe_one() }; }
 
+/// Add an affine point (Z = 1), specialized from j_add with Z2 = 1:
+/// u1 = X1, u2 = X2*Z1^2, s1 = Y1, s2 = Y2*Z1^3, z3 = 2*Z1*H.
+/// About 9 field muls vs. 16 for the generic addition.
+JPoint j_add_affine(JPoint p, FE qx, FE qy) {
+    if (j_is_inf(p)) return j_from_affine(qx, qy);
+    FE z1z1 = fe_sq(p.Z);
+    FE u1 = p.X;
+    FE u2 = fe_mul(qx, z1z1);
+    FE s1 = p.Y;
+    FE s2 = fe_mul(fe_mul(qy, p.Z), z1z1);
+    if (fe_eq(u1, u2)) {
+        if (!fe_eq(s1, s2)) return j_identity();
+        return j_double(p);
+    }
+    FE h = fe_sub(u2, u1);
+    FE i = fe_sq(fe_mul_small(h, 2));
+    FE j = fe_mul(h, i);
+    FE r = fe_mul_small(fe_sub(s2, s1), 2);
+    FE v = fe_mul(u1, i);
+    FE x3 = fe_sub(fe_sub(fe_sq(r), j), fe_mul_small(v, 2));
+    FE y3 = fe_sub(fe_mul(r, fe_sub(v, x3)), fe_mul_small(fe_mul(s1, j), 2));
+    FE z3 = fe_mul_small(fe_mul(p.Z, h), 2);
+    return JPoint{ x3, y3, z3 };
+}
+
 FE affine_x(JPoint p) {
     FE zinv = fe_inv(p.Z);
     return fe_mul(p.X, fe_sq(zinv));
@@ -316,6 +341,38 @@ kernel void test_scalar_mul(device const uint64_t* scalars [[buffer(0)]],
     FE ax = fe_mul(r.X, zinv2);
     FE ay = fe_mul(r.Y, fe_mul(zinv2, zinv));
     for (int i = 0; i < 5; i++) { out[gid * 10 + i] = ax.c[i]; out[gid * 10 + 5 + i] = ay.c[i]; }
+}
+
+// Input per thread: Jacobian p (3 FE = 15 uint32) at buffer 0, affine q
+// (2 FE = 10 uint32) at buffer 1. Output: affine x (5), y (5), and an
+// infinity flag at buffer 2 (11 uint32).
+kernel void test_add_affine(device const uint32_t* pin [[buffer(0)]],
+                            device const uint32_t* qin [[buffer(1)]],
+                            device uint32_t* out [[buffer(2)]],
+                            uint gid [[thread_position_in_grid]]) {
+    FE px, py, pz, qx, qy;
+    for (int i = 0; i < 5; i++) {
+        px.c[i] = pin[gid * 15 + i];
+        py.c[i] = pin[gid * 15 + 5 + i];
+        pz.c[i] = pin[gid * 15 + 10 + i];
+        qx.c[i] = qin[gid * 10 + i];
+        qy.c[i] = qin[gid * 10 + 5 + i];
+    }
+    JPoint r = j_add_affine(JPoint{ px, py, pz }, qx, qy);
+    if (j_is_inf(r)) {
+        for (int i = 0; i < 10; i++) out[gid * 11 + i] = 0;
+        out[gid * 11 + 10] = 1;
+        return;
+    }
+    FE zinv = fe_inv(r.Z);
+    FE zinv2 = fe_sq(zinv);
+    FE ax = fe_mul(r.X, zinv2);
+    FE ay = fe_mul(r.Y, fe_mul(zinv2, zinv));
+    for (int i = 0; i < 5; i++) {
+        out[gid * 11 + i] = ax.c[i];
+        out[gid * 11 + 5 + i] = ay.c[i];
+    }
+    out[gid * 11 + 10] = 0;
 }
 
 // ---- rho walk ----
@@ -424,10 +481,10 @@ kernel void walk(device WalkState* states [[buffer(0)]],
         uint32_t mod3 = 0;
         for (int i = 0; i < 5; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
         if (mod3 == 0) {
-            cur = j_add(cur, g);
+            cur = j_add_affine(cur, gx, gy);
             a = mn_add_one(a);
         } else if (mod3 == 1) {
-            cur = j_add(cur, target);
+            cur = j_add_affine(cur, qx, qy);
             b = mn_add_one(b);
         } else {
             cur = j_double(cur);
