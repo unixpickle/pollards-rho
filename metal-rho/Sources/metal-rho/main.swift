@@ -4,6 +4,7 @@ import MetalRhoCore
 let usage = """
 Usage: metal-rho [--selftest] [--q <hex>] [--threads N] [--steps N] [--k N]
                  [--seed N] [--max-launches N] [--bench <seconds>]
+                 [--checkpoint <path>] [--resume <path>] [--fresh]
 
   --selftest        Run CPU + GPU arithmetic tests and a small-secret
                     end-to-end GPU rho solve (exits nonzero on failure).
@@ -11,6 +12,15 @@ Usage: metal-rho [--selftest] [--q <hex>] [--threads N] [--steps N] [--k N]
                     ecdlp-80 Q from https://ecdlp.live/api/curve/ecdlp-80).
                     The y-coordinate is recovered from the curve equation.
   --bench <sec>     Benchmark throughput for <sec> seconds (does not solve).
+  --checkpoint <p>  Save a resumable checkpoint to <p> every
+                    --checkpoint-every launches (default 1000), on
+                    --max-launches/--bench exit, and on ^C/SIGTERM.
+                    An existing checkpoint is auto-resumed.
+  --resume <p>      Resume from the checkpoint at <p> (errors if none).
+                    Checkpointing continues to <p>.
+  --fresh           Discard any existing checkpoint and start from scratch.
+  --checkpoint-every N
+                    Checkpoint interval in launches (default 1000).
 """
 
 func parseArgs(_ args: [String]) -> (flags: Set<String>, values: [String: String]) {
@@ -180,6 +190,12 @@ do {
     if let qHex = values["--q"] {
         let x = FE(hex: qHex)
         target = AffinePoint(x: x, y: recoverY(x: x))
+    } else if let path = values["--resume"],
+              let ck = try? RhoCheckpoint.decoded(Data(contentsOf: URL(fileURLWithPath: path))) {
+        // Resume against the checkpoint's own target, even if the
+        // daily ecdlp-80 Q has rotated since the run started.
+        target = AffinePoint(x: ck.targetX, y: recoverY(x: ck.targetX))
+        print("resuming against checkpoint target: \(target)")
     } else {
         target = try fetchTarget()
         print("fetched today's ecdlp-80 Q: \(target)")
@@ -194,6 +210,10 @@ do {
     if let v = values["--group"] { config.groupSize = Int(v) ?? config.groupSize }
     if flags.contains("--batch") { config.useBatch = true }
     if flags.contains("--no-batch") { config.useBatch = false }
+    if let v = values["--checkpoint"] { config.checkpointPath = v }
+    if let v = values["--resume"] { config.checkpointPath = v; config.resume = true }
+    if let v = values["--checkpoint-every"] { config.checkpointEveryLaunches = Int(v) ?? config.checkpointEveryLaunches }
+    if flags.contains("--fresh") { config.freshStart = true }
     if let v = values["--bench"] {
         let seconds = Double(v) ?? 30
         config.maxSeconds = seconds

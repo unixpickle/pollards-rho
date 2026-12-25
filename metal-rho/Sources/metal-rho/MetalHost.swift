@@ -263,6 +263,43 @@ struct RhoConfig {
     /// single-walk kernel because one lane's Fermat inversion
     /// serializes the threadgroup at every step.
     var groupSize: Int = 128
+    /// Checkpoint file. When set, state is saved every
+    /// `checkpointEveryLaunches` launches (and on graceful exit /
+    /// interrupt), and an existing file is auto-resumed unless
+    /// `freshStart` is set.
+    var checkpointPath: String? = nil
+    var checkpointEveryLaunches: Int = 1000
+    /// Explicit `--resume`: error out instead of starting fresh when
+    /// no checkpoint file exists.
+    var resume: Bool = false
+    var freshStart: Bool = false
+}
+
+/// DB key for a distinguished point.
+func dpKey(x: FE, y: FE) -> String { "\(x.c)-\(y.c)" }
+
+/// Human-readable duration, e.g. "2d 3h", "1h 12m", "45s".
+func formatDuration(_ seconds: Double) -> String {
+    let total = max(0, seconds)
+    if total >= 86_400 {
+        return "\(Int(total / 86_400))d \(Int(total.truncatingRemainder(dividingBy: 86_400) / 3_600))h"
+    }
+    if total >= 3_600 {
+        return "\(Int(total / 3_600))h \(Int(total.truncatingRemainder(dividingBy: 3_600) / 60))m"
+    }
+    if total >= 60 {
+        return "\(Int(total / 60))m \(Int(total.truncatingRemainder(dividingBy: 60)))s"
+    }
+    return "\(Int(total))s"
+}
+
+/// Settable from a DispatchSource signal handler; checked once per
+/// launch so a checkpoint can be saved before exiting on ^C.
+final class InterruptFlag {
+    private let lock = NSLock()
+    private var _requested = false
+    func request() { lock.lock(); _requested = true; lock.unlock() }
+    var isRequested: Bool { lock.lock(); defer { lock.unlock() }; return _requested }
 }
 
 struct RhoResult {
@@ -337,10 +374,6 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
 
     // WalkState: 5 FE (20 bytes each) + seg UInt32 = 108 bytes.
     let stateSize = 5 * 20 + 4
-    let states = gpu.buffer(bytes: stateSize * config.threads)
-    gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [config.seed],
-            threads: config.threads)
-
     let capacity = max(1024, min(1 << 20,
         config.threads * config.stepsPerLaunch * 4 / max(1, 1 << config.kBits)))
     let staging = gpu.buffer(bytes: 80 * capacity)
@@ -350,10 +383,84 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
     var totalSteps: UInt64 = 0
     var launches = 0
     var dpSeen = 0
-    let startTime = Date()
+
+    // Restore from a checkpoint, or initialize fresh walks. A
+    // checkpoint is only valid for the same seed, thread count, k,
+    // and target x; stepsPerLaunch / group size are chunking and
+    // dispatch choices, so they may differ on resume.
+    let states: MTLBuffer
+    if let path = config.checkpointPath {
+        let exists = FileManager.default.fileExists(atPath: path)
+        if config.resume && !exists {
+            throw GPUError.mismatch("no checkpoint at \(path) to resume from")
+        }
+        if !config.freshStart && exists {
+            let ck = try RhoCheckpoint.decoded(Data(contentsOf: URL(fileURLWithPath: path)))
+            guard ck.seed == config.seed, ck.threads == UInt32(config.threads),
+                  ck.kBits == UInt32(config.kBits), ck.targetX == target.x else {
+                throw GPUError.mismatch("checkpoint at \(path) does not match current seed/threads/k/target; use --fresh to discard it")
+            }
+            if ck.stepsPerLaunch != UInt32(config.stepsPerLaunch) {
+                print("note: checkpoint used stepsPerLaunch \(ck.stepsPerLaunch), resuming with \(config.stepsPerLaunch)")
+            }
+            states = gpu.buffer(ck.states)
+            for entry in ck.entries {
+                db[dpKey(x: entry.x, y: entry.y)] = (x: entry.x, y: entry.y, a: entry.a, b: entry.b)
+            }
+            totalSteps = ck.totalSteps
+            launches = Int(ck.launches)
+            dpSeen = Int(ck.dpSeen)
+            print("resumed from \(path): launch \(launches), \(totalSteps) steps, \(db.count) distinguished points in DB")
+        } else {
+            if config.freshStart { try? FileManager.default.removeItem(atPath: path) }
+            states = gpu.buffer(bytes: stateSize * config.threads)
+            gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [config.seed],
+                    threads: config.threads)
+        }
+    } else {
+        states = gpu.buffer(bytes: stateSize * config.threads)
+        gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [config.seed],
+                threads: config.threads)
+    }
+    let sessionStart = Date()
+    let sessionStartSteps = totalSteps
+
+    var lastCheckpointLaunch = -1
+    func saveCheckpoint() throws {
+        guard let path = config.checkpointPath, launches != lastCheckpointLaunch else { return }
+        lastCheckpointLaunch = launches
+        let ck = RhoCheckpoint(seed: config.seed, threads: UInt32(config.threads),
+                               stepsPerLaunch: UInt32(config.stepsPerLaunch),
+                               kBits: UInt32(config.kBits),
+                               groupSize: UInt32(config.groupSize),
+                               targetX: target.x, totalSteps: totalSteps,
+                               launches: UInt64(launches), dpSeen: UInt64(dpSeen),
+                               states: Data(bytes: states.contents(), count: states.length),
+                               entries: Array(db.values).map { CheckpointEntry(x: $0.x, y: $0.y, a: $0.a, b: $0.b) })
+        try ck.encoded().write(to: URL(fileURLWithPath: path), options: [.atomic])
+        print("checkpoint saved: \(path) (launch \(launches), \(totalSteps) steps, \(db.count) DPs)")
+    }
+
+    // Interrupt handling only matters when there is a checkpoint to
+    // save; without one, the default ^C kill is fine.
+    let interrupt = InterruptFlag()
+    var signalSources: [DispatchSourceSignal] = []
+    if config.checkpointPath != nil {
+        for sig in [SIGINT, SIGTERM] {
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global())
+            source.setEventHandler { interrupt.request() }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+    defer { signalSources.forEach { $0.cancel() } }
 
     while launches < config.maxLaunches {
-        if let limit = config.maxSeconds, Date().timeIntervalSince(startTime) >= limit { break }
+        if interrupt.isRequested {
+            try saveCheckpoint()
+            throw GPUError.mismatch("interrupted; checkpoint saved to \(config.checkpointPath ?? "")")
+        }
+        if let limit = config.maxSeconds, Date().timeIntervalSince(sessionStart) >= limit { break }
         launches += 1
         // Reset the staging counter (host-side, shared memory).
         var zero: UInt32 = 0
@@ -403,12 +510,15 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
                              y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5))),
                              a: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5))),
                              b: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5))))
-                let key = "\(entry.x.c)-\(entry.y.c)"
+                let key = dpKey(x: entry.x, y: entry.y)
                 if let prev = db[key] {
                     if (prev.a != entry.a || prev.b != entry.b),
                        let x = solveCollision((a: prev.a, b: prev.b),
                                               (a: entry.a, b: entry.b)),
                        AffinePoint.scalarMul(FE(x.c), g) == target {
+                        if let path = config.checkpointPath {
+                            try? FileManager.default.removeItem(atPath: path)
+                        }
                         return RhoResult(secret: FE(x.c), steps: totalSteps,
                                          launches: launches,
                                          distinguishedPoints: dpSeen)
@@ -418,9 +528,25 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
                 }
             }
         }
-        if launches % config.progressEvery == 0 {
-            print("launch \(launches): \(totalSteps) steps, \(dpSeen) distinguished points, \(db.count) in DB")
+        if config.progressEvery > 0 && launches % config.progressEvery == 0 {
+            var line = "launch \(launches): \(totalSteps) steps, \(dpSeen) distinguished points, \(db.count) in DB"
+            let elapsed = Date().timeIntervalSince(sessionStart)
+            let sessionSteps = Double(totalSteps - sessionStartSteps)
+            if elapsed >= 5 && sessionSteps > 0 {
+                let rate = sessionSteps / elapsed
+                let median = RhoEstimates.medianRemainingSteps(Double(totalSteps))
+                let mean = RhoEstimates.meanRemainingSteps(Double(totalSteps))
+                line += String(format: ", %.1f Msteps/s, ETA median %@, mean %@",
+                               rate / 1e6, formatDuration(median / rate),
+                               formatDuration(mean / rate))
+            }
+            print(line)
+        }
+        if let path = config.checkpointPath, launches % max(1, config.checkpointEveryLaunches) == 0 {
+            try saveCheckpoint()
         }
     }
+    // Loop ended on maxLaunches / maxSeconds: keep the work done.
+    try saveCheckpoint()
     throw GPUError.mismatch("no collision within \(config.maxLaunches) launches (\(totalSteps) steps)")
 }

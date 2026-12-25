@@ -41,6 +41,28 @@ Without `--q`, the target is fetched at startup from
 `https://ecdlp.live/api/curve/ecdlp-80` and the `y`-coordinate is
 recovered via the `p ≡ 3 (mod 4)` square root.
 
+### Checkpoints and ETA
+
+```sh
+swift run -c release metal-rho --checkpoint metal-rho/checkpoint.bin
+swift run -c release metal-rho --resume metal-rho/checkpoint.bin   # continue
+```
+
+`--checkpoint <path>` saves a resumable checkpoint (GPU walk states,
+distinguished-point database, counters) every `--checkpoint-every`
+launches (default 1000), on `--max-launches`/`--bench` exit, and on
+^C/SIGTERM. Writes are atomic, so a killed run loses at most one
+interval. An existing checkpoint is auto-resumed; `--resume` requires
+one and adopts the checkpoint's own target (even after the daily Q
+rotates); `--fresh` discards it. Resume requires the same seed, thread
+count, `k`, and target; `--steps` and `--group` may differ. The
+checkpoint is deleted when a solution is found.
+
+Progress lines show the session rate and conditional remaining-time
+estimates from the Rayleigh model `P(T > k) = exp(-k²/n)` (mean
+`√(πn)/2 · e^{k²/n} · erfc(k/√n)`, median `√(k² + n ln 2) − k`),
+e.g. `launch 40: 335544320 steps, ..., 51.2 Msteps/s, ETA median 4h 57m, mean 5h 17m`.
+
 ## Status
 
 - Field arithmetic, Jacobian scalar multiplication, walk with
@@ -60,5 +82,5 @@ recovered via the `p ≡ 3 (mod 4)` square root.
   arithmetic (e.g. 32-bit limbs) or parallelizing the inversion
   itself, neither of which is implemented. A complete 2⁴⁰ solve
   has **not** been run to completion.
-- Not yet implemented: distinguished-point checkpointing to disk
-  (PLAN phase 6). The walk holds its database in memory only.
+- Checkpointing to disk (PLAN phase 6) is implemented; see
+  "Checkpoints and ETA" above.
