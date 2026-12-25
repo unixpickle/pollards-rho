@@ -120,8 +120,10 @@ func runSelfTest() throws {
     let solved = solveCollision((a: plantedA1, b: b1), (a: a2, b: b2))
     precondition(solved == ModN(UInt64(secret)), "synthetic collision solve failed")
     print("Collision solve: PASS")
-    try gpuTestWalkInvariant(gpu)
+    try gpuTestWalkInvariant(gpu, threads: 8192, steps: 256, secret: 1)
     print("GPU walk representation invariant: PASS")
+    try gpuTestWalkInvariant(gpu, threads: 32, steps: 32, useBatch: true)
+    print("GPU walk_batch representation invariant: PASS")
 }
 
 let (flags, values) = parseArgs(CommandLine.arguments)
@@ -186,6 +188,10 @@ do {
     if let v = values["--k"] { config.kBits = Int(v) ?? config.kBits }
     if let v = values["--seed"] { config.seed = UInt64(v) ?? config.seed }
     if let v = values["--max-launches"] { config.maxLaunches = Int(v) ?? config.maxLaunches }
+    if let v = values["--progress-every"] { config.progressEvery = Int(v) ?? config.progressEvery }
+    if let v = values["--group"] { config.groupSize = Int(v) ?? config.groupSize }
+    if flags.contains("--batch") { config.useBatch = true }
+    if flags.contains("--no-batch") { config.useBatch = false }
     if let v = values["--bench"] {
         let seconds = Double(v) ?? 30
         config.maxSeconds = seconds

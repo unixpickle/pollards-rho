@@ -11,9 +11,18 @@ cofactor 1). See `PLAN.md` for the design.
   (five base-2^16 limbs, `2^80 ≡ 65` folding), Jacobian curve
   arithmetic, scalar multiplication, and mod-`n` coefficient math.
   This is the verification oracle for the GPU code.
-- `Sources/metal-rho/Kernel.metal` — the walk kernel: Jacobian
-  points, one Fermat inversion per step to get affine `x` for the
-  `x mod 3` partition, distinguished-point staging to a shared ring.
+- `Sources/metal-rho/Kernel.metal` — the walk kernels: Jacobian
+  points, distinguished-point staging to a shared ring. `walk`
+  computes affine `x` once per step (shared between the
+  distinguished-point test and the `x mod 3` partition) with one
+  Fermat inversion, using specialized affine additions for `G`/`Q`.
+  `walk_batch` instead inverts all threadgroup members' `Z` values
+  together (Montgomery's trick, parallel prefix/suffix scans, one
+  inversion per threadgroup per step) and is the default when the
+  thread count is a multiple of 32.
+- `Sources/metal-rho/SmallKernel.metal` — the same kernels for the
+  2⁴⁰ Go demo curve (`--small`), where a full solve runs in
+  ~0.1 s and can be exercised end-to-end in debug builds.
 - `Sources/metal-rho/MetalHost.swift` — dispatch loop, distinguished
   point database, collision solving, candidate verification.
 - `Sources/metal-rho/main.swift` — CLI and self-tests.
@@ -24,7 +33,7 @@ cofactor 1). See `PLAN.md` for the design.
 ```sh
 swift run metal-rho --selftest          # CPU + GPU arithmetic, walk invariant, collision solve
 swift run -c release metal-rho --bench 20 --threads 8192 --steps 256 --k 20
-swift run -c release metal-rho --threads 8192 --steps 256 --k 20   # full solve (~13 h expected)
+swift run -c release metal-rho --threads 8192 --steps 256 --k 20   # full solve (~5 h expected)
 swift run -c release metal-rho --q <hex x-coordinate>               # override today's Q
 ```
 
@@ -37,9 +46,19 @@ recovered via the `p ≡ 3 (mod 4)` square root.
 - Field arithmetic, Jacobian scalar multiplication, walk with
   distinguished points, host database, and verified collision
   solving are implemented and tested (`swift test`, `--selftest`).
-- Measured on an Apple M2 Max: ~20 Msteps/s in release, so a full
-  `√(πn/4) ≈ 9.7×10¹¹`-step solve is expected to take ~13 hours.
-  A complete 2⁴⁰ solve has **not** been run to completion.
-- Not yet implemented: batch inversion (PLAN phase 5) and
-  distinguished-point checkpointing to disk (phase 6). The walk
-  currently pays one Fermat inversion per step.
+- Measured on an Apple M2 Max (release, `k=20`): single walk
+  ~24 Msteps/s at 8192 threads, ~44 Msteps/s at 32768 threads;
+  batch inversion ~48 Msteps/s at 8192 threads and ~51 Msteps/s
+  at 32768 threads (threadgroup 128). Batch inversion therefore
+  helps ~2× at modest thread counts but only ~15% at saturation:
+  one lane's Fermat inversion serializes each threadgroup at
+  every step, and the ~158 field multiplications it costs
+  dominate the parallel scans. A full
+  `√(πn/4) ≈ 9.7×10¹¹`-step solve is expected to take ~5.3 hours
+  at the batch rate — still above the <1 h target, which would
+  need ≥270 Msteps/s. Further speed would require cheaper field
+  arithmetic (e.g. 32-bit limbs) or parallelizing the inversion
+  itself, neither of which is implemented. A complete 2⁴⁰ solve
+  has **not** been run to completion.
+- Not yet implemented: distinguished-point checkpointing to disk
+  (PLAN phase 6). The walk holds its database in memory only.
