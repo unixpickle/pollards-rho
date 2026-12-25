@@ -393,7 +393,33 @@ kernel void walk(device WalkState* states [[buffer(0)]],
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
         if (j_is_inf(cur)) break;
+        // One inversion per step: this affine x serves both the
+        // distinguished-point test and the partition below. A point
+        // produced by the previous step is tested here, before it is
+        // advanced, so the post-step point needs no second inversion.
         FE x = affine_x(cur);
+        if (is_distinguished(x, kBits)) {
+            uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+            if (idx < stagingCapacity) {
+                FE zinv = fe_inv(cur.Z);
+                FE ay = fe_mul(cur.Y, fe_mul(fe_sq(zinv), zinv));
+                staging[idx].x = x;
+                staging[idx].y = ay;
+                staging[idx].a = a;
+                staging[idx].b = b;
+            }
+            // Restart from a fresh deterministic start and let the
+            // next iteration compute its x (sacrificing one step).
+            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
+                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
+            uint64_t s = splitmix64(state).value;
+            if (s == 0) s = 1;
+            cur = make_start(s, g, target);
+            a = fe_from_u64(s);
+            b = fe_from_u64(s);
+            seg++;
+            continue;
+        }
         // x mod 3 from the affine x: x = sum c[i] * 2^(16i); 2^16 ≡ 1 (mod 3).
         uint32_t mod3 = 0;
         for (int i = 0; i < 5; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
@@ -407,29 +433,6 @@ kernel void walk(device WalkState* states [[buffer(0)]],
             cur = j_double(cur);
             a = mn_double(a);
             b = mn_double(b);
-        }
-        if (j_is_inf(cur)) break;
-
-        if (is_distinguished(affine_x(cur), kBits)) {
-            uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-            if (idx < stagingCapacity) {
-                FE ax = affine_x(cur);
-                FE zinv = fe_inv(cur.Z);
-                FE ay = fe_mul(cur.Y, fe_mul(fe_sq(zinv), zinv));
-                staging[idx].x = ax;
-                staging[idx].y = ay;
-                staging[idx].a = a;
-                staging[idx].b = b;
-            }
-            // Restart from a fresh deterministic start.
-            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
-                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
-            uint64_t s = splitmix64(state).value;
-            if (s == 0) s = 1;
-            cur = make_start(s, g, target);
-            a = fe_from_u64(s);
-            b = fe_from_u64(s);
-            seg++;
         }
     }
     states[gid].X = cur.X;
