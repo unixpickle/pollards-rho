@@ -285,7 +285,7 @@ func solveCollision(_ prev: (a: ModN, b: ModN), _ entry: (a: ModN, b: ModN)) -> 
 /// every thread's affine point equals a*G + b*Q for its coefficients.
 /// This validates the GPU step function, coefficient updates, and
 /// affine-x partition without needing a sqrt(n) collision.
-func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatch: Bool = false, secret: UInt64 = 987654321) throws {
+func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatch: Bool = false, secret: UInt64 = 987654321, groupSize: Int = 32) throws {
     let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
     let target = AffinePoint.scalarMul(secret, g)
     let gBuf = makeBuffer(gpu, pointLimbs(g))
@@ -297,9 +297,10 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatc
     let staging = gpu.buffer(bytes: 80 * 1024)
     let counter = gpu.buffer(bytes: 4)
     if useBatch {
+        precondition(threads % groupSize == 0, "batch invariant: threads \(threads) not a multiple of group \(groupSize)")
         gpu.run("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
-                args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024), UInt32(32)],
-                threads: threads, groupSize: 32)
+                args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024), UInt32(groupSize)],
+                threads: threads, groupSize: groupSize)
     } else {
         gpu.run("walk", buffers: [states, gBuf, qBuf, staging, counter],
                 args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
@@ -328,6 +329,9 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatc
 /// collision is found (or maxLaunches is reached).
 func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> RhoResult {
     let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
+    // Q == -G makes every make_start(s, G, Q) the identity, so all
+    // walks would break immediately and never progress.
+    precondition(target != AffinePoint(x: g.x, y: FE.neg(g.y)), "target is -G")
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
 
@@ -382,7 +386,14 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
         }
         totalSteps += UInt64(config.threads * config.stepsPerLaunch)
 
-        let count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
+        var count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
+        // The kernel increments the counter even when idx >= capacity
+        // (the entry is then dropped). Never read past the staging
+        // buffer; a clamped launch signals a dropped-DP overflow.
+        if count > UInt32(capacity) {
+            print("warning: launch \(launches): \(count) distinguished points exceed staging capacity \(capacity); \(count - UInt32(capacity)) dropped")
+            count = UInt32(capacity)
+        }
         dpSeen += Int(count)
         if count > 0 {
             let ptr = staging.contents().bindMemory(to: UInt32.self, capacity: staging.length / 4)

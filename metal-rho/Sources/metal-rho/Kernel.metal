@@ -449,7 +449,18 @@ kernel void walk(device WalkState* states [[buffer(0)]],
     uint32_t seg = states[gid].seg;
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
-        if (j_is_inf(cur)) break;
+        // Restart on infinity instead of dying: a thread that breaks
+        // here would stay at infinity for every later launch.
+        while (j_is_inf(cur)) {
+            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
+                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
+            uint64_t s = splitmix64(state).value;
+            if (s == 0) s = 1;
+            cur = make_start(s, g, target);
+            a = fe_from_u64(s);
+            b = fe_from_u64(s);
+            seg++;
+        }
         // One inversion per step: this affine x serves both the
         // distinguished-point test and the partition below. A point
         // produced by the previous step is tested here, before it is
@@ -530,7 +541,11 @@ kernel void walk_batch(device WalkState* states [[buffer(0)]],
     threadgroup FE invTotal;
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
-        if (j_is_inf(cur)) {
+        // Restart on infinity without skipping the threadgroup
+        // barriers below (a `continue` here would hang the group).
+        // make_start is only ever infinity when Q == -G, which
+        // runMetalRho rejects, so this terminates immediately.
+        while (j_is_inf(cur)) {
             uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
                              ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
             uint64_t s = splitmix64(state).value;
@@ -539,26 +554,28 @@ kernel void walk_batch(device WalkState* states [[buffer(0)]],
             a = fe_from_u64(s);
             b = fe_from_u64(s);
             seg++;
-            if (j_is_inf(cur)) continue;
         }
         // Batch-invert every member's Z (Montgomery's trick).
         zs[tid] = cur.Z;
         pref[tid] = zs[tid];
         suff[tid] = zs[tid];
-        // Inclusive scans with one barrier per iteration: the barrier
-        // after each write makes it visible to the next iteration's
-        // read, so no barrier is needed before the read.
+        // Inclusive scans. Two barriers per iteration: one so all
+        // reads see the previous iteration's writes, one so all
+        // reads in this iteration complete before any write. (A
+        // single barrier between read and write would let a fast
+        // thread's next read race a slow thread's previous write.)
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         for (uint32_t offset = 1; offset < tgSize; offset <<= 1) {
             FE addend = (tid >= offset) ? pref[tid - offset] : fe_one();
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             if (tid >= offset) pref[tid] = fe_mul(pref[tid], addend);
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         for (uint32_t offset = 1; offset < tgSize; offset <<= 1) {
             FE addend = (tid + offset < tgSize) ? suff[tid + offset] : fe_one();
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             if (tid + offset < tgSize) suff[tid] = fe_mul(suff[tid], addend);
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         if (tid == 0) invTotal = fe_inv(pref[tgSize - 1]);

@@ -122,8 +122,10 @@ func runSelfTest() throws {
     print("Collision solve: PASS")
     try gpuTestWalkInvariant(gpu, threads: 8192, steps: 256, secret: 1)
     print("GPU walk representation invariant: PASS")
-    try gpuTestWalkInvariant(gpu, threads: 32, steps: 32, useBatch: true)
-    print("GPU walk_batch representation invariant: PASS")
+    // Group 128 = 4 warps: a single-warp (32) test runs lockstep and
+    // cannot expose the scan-barrier race fixed in walk_batch.
+    try gpuTestWalkInvariant(gpu, threads: 128, steps: 256, useBatch: true, groupSize: 128)
+    print("GPU walk_batch representation invariant (group 128): PASS")
 }
 
 let (flags, values) = parseArgs(CommandLine.arguments)

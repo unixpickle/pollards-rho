@@ -90,9 +90,13 @@ func gpuTestSmallWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32) th
     for stepCount in [0, 1, 2, 3, 4, 5, 8, 16, steps] {
         try checkSmallWalkInvariant(gpu, threads: threads, steps: stepCount)
     }
+    // Batch variant at group 128 (4 warps): exposes scan-barrier races
+    // that a single-warp group cannot.
+    try checkSmallWalkInvariant(gpu, threads: 128, steps: 64, useBatch: true, groupSize: 128)
+    print("GPU small walk_batch invariant (group 128): PASS")
 }
 
-func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int) throws {
+func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int, useBatch: Bool = false, groupSize: Int = 32) throws {
     let g = SmallPoint.generator()
     let secret: UInt64 = 987654321
     let target = SmallPoint.scalarMul(secret, g)
@@ -103,9 +107,16 @@ func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int) throws {
                  threads: threads)
     let staging = gpu.buffer(bytes: 32 * 1024)
     let counter = gpu.buffer(bytes: 4)
-    gpu.runSmall("walk", buffers: [states, gBuf, qBuf, staging, counter],
-                 args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
-                 threads: threads)
+    if useBatch {
+        precondition(threads % groupSize == 0, "small batch invariant: threads \(threads) not a multiple of group \(groupSize)")
+        gpu.runSmall("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
+                     args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024), UInt32(groupSize)],
+                     threads: threads, groupSize: groupSize)
+    } else {
+        gpu.runSmall("walk", buffers: [states, gBuf, qBuf, staging, counter],
+                     args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
+                     threads: threads)
+    }
     let ptr = states.contents().bindMemory(to: UInt64.self, capacity: states.length / 8)
     for tid in 0..<threads {
         let base = tid * 6
@@ -128,6 +139,9 @@ func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int) throws {
 func runSmallRho(gpu: GPU, secret: UInt64, config: SmallConfig) throws -> (found: UInt64, steps: UInt64, launches: Int, dps: Int) {
     let g = SmallPoint.generator()
     let target = SmallPoint.scalarMul(secret, g)
+    // secret == q-1 makes target == -G: every start point is the
+    // identity and the walks would never progress.
+    precondition(target != SmallPoint(x: g.x, y: SmallCurve.neg(g.y)), "secret is q-1 (target is -G)")
     let gBuf = makeBuffer(gpu, [g.x, g.y])
     let qBuf = makeBuffer(gpu, [target.x, target.y])
     precondition(config.threads % config.groupSize == 0 || !config.useBatch)
@@ -161,7 +175,13 @@ func runSmallRho(gpu: GPU, secret: UInt64, config: SmallConfig) throws -> (found
                          threads: config.threads)
         }
         totalSteps += UInt64(config.threads * config.stepsPerLaunch)
-        let count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
+        var count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
+        // Kernel increments the counter even when idx >= capacity
+        // (entry dropped); never read past the staging buffer.
+        if count > UInt32(capacity) {
+            print("warning: launch \(launches): \(count) distinguished points exceed staging capacity \(capacity); \(count - UInt32(capacity)) dropped")
+            count = UInt32(capacity)
+        }
         dpSeen += Int(count)
         let ptr = staging.contents().bindMemory(to: UInt64.self, capacity: staging.length / 8)
         for idx in 0..<Int(count) {

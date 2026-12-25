@@ -265,7 +265,9 @@ kernel void walk_batch(device uint64_t* states [[buffer(0)]],
     threadgroup uint64_t invTotal;
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
-        if (s_is_inf(cur)) {
+        // While (not if): a restart that yields infinity again must
+        // not fall through to inverting Z == 0.
+        while (s_is_inf(cur)) {
             SRestart rr = s_restart(seed, gid, seg, g, target); cur = rr.p; a = rr.a; b = rr.b;
             seg++;
         }
@@ -273,19 +275,21 @@ kernel void walk_batch(device uint64_t* states [[buffer(0)]],
         zs[tid] = cur.z;
         pref[tid] = zs[tid];
         suff[tid] = zs[tid];
-        // One barrier per scan iteration: the barrier after each
-        // write makes it visible to the next iteration's read.
+        // Two barriers per scan iteration: one so all reads see the
+        // previous iteration's writes, one so all reads in this
+        // iteration complete before any write.
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         for (uint32_t offset = 1; offset < tgSize; offset <<= 1) {
             uint64_t addend = (tid >= offset) ? pref[tid - offset] : 1;
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             if (tid >= offset) pref[tid] = s_mul(pref[tid], addend);
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         for (uint32_t offset = 1; offset < tgSize; offset <<= 1) {
             uint64_t addend = (tid + offset < tgSize) ? suff[tid + offset] : 1;
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             if (tid + offset < tgSize) suff[tid] = s_mul(suff[tid], addend);
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
         if (tid == 0) invTotal = s_inv(pref[tgSize - 1]);
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
