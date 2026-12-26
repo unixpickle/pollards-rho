@@ -290,7 +290,29 @@ public struct ModN: Equatable, Hashable, CustomStringConvertible {
                 rem[j] = rem[j - 1]
             }
             rem[0] = digits[i]
-            // Subtract n (as 6 limbs: modulus + [0]) while rem >= n.
+            // rem < n * 2^16 + 2^16, so rem[5] (the part above
+            // 2^80) is a good quotient estimate: subtract n * rem[5]
+            // once, leaving rem < 2n, then subtract n at most once
+            // more. (Subtracting n one at a time here took up to
+            // 65536 iterations per digit -- ~150 ms per multiply.)
+            if rem[5] != 0 {
+                var sub = [UInt64](repeating: 0, count: 6)
+                var carry: UInt64 = 0
+                for j in 0..<5 {
+                    let v = UInt64(Self.modulus[j]) * rem[5] + carry
+                    sub[j] = v & 0xFFFF
+                    carry = v >> 16
+                }
+                sub[5] = carry
+                var borrow: UInt64 = 0
+                for j in 0..<6 {
+                    let v = rem[j] &- sub[j] &- borrow
+                    rem[j] = v & 0xFFFF
+                    borrow = v >> 63
+                }
+                // n * rem[5] <= rem[5] * 2^80 <= rem, so no borrow.
+                precondition(borrow == 0)
+            }
             while remGe(rem, Self.modulus) {
                 var borrow: UInt64 = 0
                 for j in 0..<5 {

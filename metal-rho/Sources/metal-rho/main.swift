@@ -136,9 +136,41 @@ func runSelfTest() throws {
     // cannot expose the scan-barrier race fixed in walk_batch.
     try gpuTestWalkInvariant(gpu, threads: 128, steps: 256, useBatch: true, groupSize: 128)
     print("GPU walk_batch representation invariant (group 128): PASS")
+    let dpTarget = AffinePoint.scalarMul(UInt64(987654321), AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY))
+    try gpuTestDPStaging(gpu, target: dpTarget, threads: 256, steps: 256, kBits: 8, launches: 100,
+                         useBatch: true, groupSize: 128)
+    print("GPU walk_batch DP staging: PASS")
+    try gpuTestDPStaging(gpu, target: dpTarget, threads: 128, steps: 256, kBits: 8, launches: 100,
+                         useBatch: false)
+    print("GPU walk DP staging: PASS")
+    try gpuTestBatchDeterminism(gpu)
 }
 
 let (flags, values) = parseArgs(CommandLine.arguments)
+if flags.contains("--dp-staging-test") {
+    do {
+        let gpu = GPU()
+        let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
+        let target: AffinePoint
+        if let qHex = values["--q"] {
+            target = AffinePoint(x: FE(hex: qHex), y: recoverY(x: FE(hex: qHex)))
+        } else {
+            target = AffinePoint.scalarMul(UInt64(values["--secret"] ?? "987654321") ?? 987654321, g)
+        }
+        try gpuTestDPStaging(gpu, target: target,
+                             threads: Int(values["--threads"] ?? "256") ?? 256,
+                             steps: Int(values["--steps"] ?? "256") ?? 256,
+                             kBits: Int(values["--k"] ?? "8") ?? 8,
+                             launches: Int(values["--launches"] ?? "100") ?? 100,
+                             useBatch: !flags.contains("--no-batch"),
+                             groupSize: Int(values["--group"] ?? "128") ?? 128)
+        print("DP staging test: PASS")
+    } catch {
+        fputs("DP STAGING TEST FAILED: \(error)\n", stderr)
+        exit(1)
+    }
+    exit(0)
+}
 if flags.contains("--help") || flags.contains("-h") {
     print(usage)
     exit(0)

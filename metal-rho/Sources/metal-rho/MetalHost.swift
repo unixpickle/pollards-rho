@@ -362,6 +362,149 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatc
     }
 }
 
+/// DP-staging test: run several launches of persistent walk states at
+/// a small k (many distinguished points per launch, frequent DP
+/// restarts), drain the staging buffer exactly like `runMetalRho`,
+/// and verify on the host that every staged entry satisfies
+/// a*G + b*Q == (x, y). Duplicates are classified: identical
+/// representations are suspicious (they should not recur), while
+/// differing representations must yield the planted secret. This
+/// exercises the DP staging path that `gpuTestWalkInvariant` misses
+/// (it uses k=30, so no distinguished points are ever staged).
+func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps: Int = 256,
+                      kBits: Int = 8, launches: Int = 100,
+                      useBatch: Bool = true, groupSize: Int = 128) throws {
+    let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
+    let gBuf = makeBuffer(gpu, pointLimbs(g))
+    let qBuf = makeBuffer(gpu, pointLimbs(target))
+    let stateSize = 5 * 20 + 4
+    let states = gpu.buffer(bytes: stateSize * threads)
+    gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
+            threads: threads)
+    let capacity = 16384
+    let staging = gpu.buffer(bytes: 80 * capacity)
+    let counter = gpu.buffer(bytes: 4)
+    var db: [String: (x: FE, y: FE, a: ModN, b: ModN)] = [:]
+    var staged = 0
+    var identicalDupes = 0
+    var solvedDupes = 0
+    for launch in 1...launches {
+        var zero: UInt32 = 0
+        memcpy(counter.contents(), &zero, 4)
+        if useBatch {
+            precondition(threads % groupSize == 0,
+                         "DP staging: threads \(threads) not a multiple of group \(groupSize)")
+            gpu.run("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
+                    args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
+                           UInt32(capacity), UInt32(groupSize)],
+                    threads: threads, groupSize: groupSize)
+        } else {
+            gpu.run("walk", buffers: [states, gBuf, qBuf, staging, counter],
+                    args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
+                           UInt32(capacity)],
+                    threads: threads)
+        }
+        let count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
+        guard count <= UInt32(capacity) else {
+            throw GPUError.mismatch("DP staging launch \(launch): count \(count) exceeds capacity \(capacity)")
+        }
+        staged += Int(count)
+        guard count > 0 else { continue }
+        let ptr = staging.contents().bindMemory(to: UInt32.self, capacity: staging.length / 4)
+        for idx in 0..<Int(count) {
+            let base = idx * 20
+            let entry = (x: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5))),
+                         y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5))),
+                         a: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5))),
+                         b: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5))))
+            if !AffinePoint(x: entry.x, y: entry.y).onCurve() {
+                throw GPUError.mismatch("DP staging launch \(launch) idx \(idx): staged point off curve: (\(entry.x), \(entry.y))")
+            }
+            let rep = AffinePoint.add(AffinePoint.scalarMul(FE(entry.a.c), g),
+                                      AffinePoint.scalarMul(FE(entry.b.c), target))
+            if rep != AffinePoint(x: entry.x, y: entry.y) {
+                throw GPUError.mismatch("DP staging launch \(launch) idx \(idx): staged rep a=\(entry.a) b=\(entry.b) gives \(rep), staged point (\(entry.x), \(entry.y))")
+            }
+            let key = dpKey(x: entry.x, y: entry.y)
+            if let prev = db[key] {
+                if prev.a == entry.a && prev.b == entry.b {
+                    identicalDupes += 1
+                    print("DP staging: identical duplicate at launch \(launch): (\(entry.x), \(entry.y)) a=\(entry.a) b=\(entry.b)")
+                } else if let solved = solveCollision((a: prev.a, b: prev.b),
+                                                     (a: entry.a, b: entry.b)),
+                          AffinePoint.scalarMul(FE(solved.c), g) == target {
+                    solvedDupes += 1
+                    print("DP staging: genuine collision at launch \(launch), secret \(solved)")
+                } else {
+                    throw GPUError.mismatch("DP staging launch \(launch): duplicate with differing reps did not solve: prev a=\(prev.a) b=\(prev.b), entry a=\(entry.a) b=\(entry.b)")
+                }
+            } else {
+                db[key] = entry
+            }
+        }
+    }
+    // Final walk-state invariant after DP restarts.
+    let ptr = states.contents().bindMemory(to: UInt32.self, capacity: states.length / 4)
+    for tid in 0..<threads {
+        let base = tid * (stateSize / 4)
+        let x = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5)))
+        let y = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5)))
+        let z = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5)))
+        let a = ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5)))
+        let b = ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 20), count: 5)))
+        guard !z.isZero() else { throw GPUError.mismatch("DP staging: thread \(tid) ended at infinity") }
+        let zinv = FE.inv(z)
+        let zinv2 = FE.sq(zinv)
+        let affine = AffinePoint(x: FE.mul(x, zinv2), y: FE.mul(y, FE.mul(zinv2, zinv)))
+        let want = AffinePoint.add(AffinePoint.scalarMul(FE(a.c), g),
+                                   AffinePoint.scalarMul(FE(b.c), target))
+        if affine != want {
+            throw GPUError.mismatch("DP staging final state thread \(tid): got \(affine), want \(want)")
+        }
+    }
+    print("DP staging (\(useBatch ? "batch group \(groupSize)" : "single"), \(launches) launches): \(staged) staged, \(db.count) in DB, \(identicalDupes) identical duplicates, \(solvedDupes) genuine collisions")
+}
+
+/// Determinism check for `walk_batch`: the same seed, thread count,
+/// and launch count must always produce identical final walk states
+/// and DP counts. The pre-d1483e8 single-barrier scan race made the
+/// kernel nondeterministic (corrupting Z inversions), which silently
+/// degraded a production run; this catches a recurrence.
+func gpuTestBatchDeterminism(_ gpu: GPU, threads: Int = 32768, steps: Int = 256,
+                             kBits: Int = 20, launches: Int = 200) throws {
+    let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
+    let target = AffinePoint.scalarMul(UInt64(987654321), g)
+    let gBuf = makeBuffer(gpu, pointLimbs(g))
+    let qBuf = makeBuffer(gpu, pointLimbs(target))
+    let stateSize = 5 * 20 + 4
+    let capacity = 16384
+    var runs: [Data] = []
+    var counts: [UInt32] = []
+    for _ in 0..<2 {
+        let states = gpu.buffer(bytes: stateSize * threads)
+        gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
+                threads: threads)
+        let staging = gpu.buffer(bytes: 80 * capacity)
+        let counter = gpu.buffer(bytes: 4)
+        var totalCount: UInt32 = 0
+        for _ in 1...launches {
+            var zero: UInt32 = 0
+            memcpy(counter.contents(), &zero, 4)
+            gpu.run("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
+                    args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
+                           UInt32(capacity), UInt32(128)],
+                    threads: threads, groupSize: 128)
+            totalCount += counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
+        }
+        runs.append(Data(bytes: states.contents(), count: states.length))
+        counts.append(totalCount)
+    }
+    guard runs[0] == runs[1], counts[0] == counts[1] else {
+        throw GPUError.mismatch("walk_batch nondeterministic: DP counts \(counts), final states differ")
+    }
+    print("GPU walk_batch determinism (\(threads) threads, \(launches) launches, \(counts[0]) DPs): PASS")
+}
+
 /// Run distinguished-point Pollard rho on the GPU until a verified
 /// collision is found (or maxLaunches is reached).
 func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> RhoResult {
