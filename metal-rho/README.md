@@ -10,7 +10,10 @@ cofactor 1). See `PLAN.md` for the design.
 - `Sources/MetalRhoCore/` — host-side 80-bit field arithmetic
   (five base-2^16 limbs, `2^80 ≡ 65` folding), Jacobian curve
   arithmetic, scalar multiplication, and mod-`n` coefficient math.
-  This is the verification oracle for the GPU code.
+  This is the verification oracle for the GPU code. Also
+  `Checkpoint.swift` (resumable run state) and `Estimates.swift`
+  (Rayleigh remaining-time model), plus `SmallCurve.swift`, the
+  host oracle for the 2⁴⁰ demo curve.
 - `Sources/metal-rho/Kernel.metal` — the walk kernels: Jacobian
   points, distinguished-point staging to a shared ring. `walk`
   computes affine `x` once per step (shared between the
@@ -25,8 +28,11 @@ cofactor 1). See `PLAN.md` for the design.
   ~0.1 s and can be exercised end-to-end in debug builds.
 - `Sources/metal-rho/MetalHost.swift` — dispatch loop, distinguished
   point database, collision solving, candidate verification.
+- `Sources/metal-rho/SmallHost.swift` — `--small` driver and
+  small-curve GPU tests.
 - `Sources/metal-rho/main.swift` — CLI and self-tests.
-- `Kernel.metallib` — precompiled kernel (regenerate with `./build.sh`).
+- `Sources/metal-rho/*.metallib` — precompiled kernels (regenerate
+  with `./build.sh`).
 
 ## Usage
 
@@ -35,6 +41,7 @@ swift run metal-rho --selftest          # CPU + GPU arithmetic, walk invariant, 
 swift run -c release metal-rho --bench 20 --threads 8192 --steps 256 --k 20
 swift run -c release metal-rho --threads 8192 --steps 256 --k 20   # full solve (~5 h expected)
 swift run -c release metal-rho --q <hex x-coordinate>               # override today's Q
+swift run metal-rho --small --threads 64 --steps 32 --k 8           # 2^40 demo curve, ~0.1 s
 ```
 
 Without `--q`, the target is fetched at startup from
@@ -80,7 +87,12 @@ e.g. `launch 40: 335544320 steps, ..., 51.2 Msteps/s, ETA median 4h 57m, mean 5h
   at the batch rate — still above the <1 h target, which would
   need ≥270 Msteps/s. Further speed would require cheaper field
   arithmetic (e.g. 32-bit limbs) or parallelizing the inversion
-  itself, neither of which is implemented. A complete 2⁴⁰ solve
-  has **not** been run to completion.
+  itself, neither of which is implemented.
+- **Completed solve:** the Dec 25, 2026 ecdlp-80 challenge was
+  solved in 664,738,463,744 steps, 79,243 launches, and 13,115.9 s
+  of GPU time (better than the expected mean — a lucky draw),
+  and submitted as `unixpickle`, finishing rank 6 that day.
+  The Dec 26 run was launched the following morning with the same
+  settings.
 - Checkpointing to disk (PLAN phase 6) is implemented; see
   "Checkpoints and ETA" above.
