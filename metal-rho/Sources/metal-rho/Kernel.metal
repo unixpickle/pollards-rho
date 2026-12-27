@@ -165,13 +165,31 @@ FE fe_mul_small(FE a, uint32_t k) {
 
 FE fe_sq(FE a) { return fe_mul(a, a); }
 
-FE fe_pow(FE base, FE exp) {
-    FE result = fe_one();
-    for (int i = 2; i >= 0; i--) {
-        for (int bit = 31; bit >= 0; bit--) {
-            result = fe_sq(result);
-            if (((exp.c[i] >> bit) & 1u) != 0) result = fe_mul(result, base);
-        }
+// The w-bit window of `exp` starting at bit `bitPos` (LSB = bit 0).
+uint32_t exp_window(FE exp, int bitPos) {
+    int limb = bitPos / 32;
+    int shift = bitPos % 32;
+    uint32_t v = exp.c[limb] >> shift;
+    if (shift + 4 > 32 && limb + 1 < 3) v |= exp.c[limb + 1] << (32 - shift);
+    return v & 0xFu;
+}
+
+// Windowed exponentiation with window size 4, for 80-bit exponents.
+// Precomputes base^1..base^15 in a 16-entry table (14 muls), then
+// consumes the exponent in 20 nibbles: 76 squarings + 19 window
+// muls, 109 muls total vs. 174 for square-and-multiply over 96
+// bits. Larger windows lose: building the table costs 2^w - 1
+// muls, which outweighs the saved window muls past w = 4.
+FE fe_pow_windowed(FE base, FE exp) {
+    FE table[15]; // table[i] = base^(i+1)
+    table[0] = base;
+    for (int i = 1; i < 15; i++) table[i] = fe_mul(table[i - 1], base);
+    uint32_t top = exp_window(exp, 76);
+    FE result = (top == 0) ? fe_one() : table[top - 1];
+    for (int bitPos = 72; bitPos >= 0; bitPos -= 4) {
+        for (int s = 0; s < 4; s++) result = fe_sq(result);
+        uint32_t v = exp_window(exp, bitPos);
+        if (v != 0) result = fe_mul(result, table[v - 1]);
     }
     return result;
 }
@@ -179,7 +197,7 @@ FE fe_pow(FE base, FE exp) {
 FE fe_inv(FE a) {
     FE exp; // p - 2 = 2^80 - 67
     exp.c[0] = 0xFFFFFFBDu; exp.c[1] = 0xFFFFFFFFu; exp.c[2] = 0x0000FFFFu;
-    return fe_pow(a, exp);
+    return fe_pow_windowed(a, exp);
 }
 
 // ---- mod-n coefficient arithmetic (add 1 / double only) ----
