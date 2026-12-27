@@ -144,8 +144,31 @@ final class GPU {
 
 }
 
-func feLimbs(_ f: FE) -> [UInt32] { f.c }
-func pointLimbs(_ p: AffinePoint) -> [UInt32] { p.x.c + p.y.c }
+// GPU field elements are three base-2^32 limbs; the host oracle uses
+// five base-2^16 limbs. These helpers convert at the GPU boundary.
+func gpuLimbs(_ f: FE) -> [UInt32] {
+    [f.c[0] | (f.c[1] << 16), f.c[2] | (f.c[3] << 16), f.c[4]]
+}
+func pointLimbs(_ p: AffinePoint) -> [UInt32] { gpuLimbs(p.x) + gpuLimbs(p.y) }
+
+/// Host 16-bit limbs for a GPU field element at `offset` (3 words).
+func unpackFE32(_ ptr: UnsafePointer<UInt32>, at offset: Int) -> FE {
+    FE([ptr[offset] & 0xFFFF, ptr[offset] >> 16,
+        ptr[offset + 1] & 0xFFFF, ptr[offset + 1] >> 16,
+        ptr[offset + 2] & 0xFFFF])
+}
+func unpackModN32(_ ptr: UnsafePointer<UInt32>, at offset: Int) -> ModN {
+    ModN([ptr[offset] & 0xFFFF, ptr[offset] >> 16,
+          ptr[offset + 1] & 0xFFFF, ptr[offset + 1] >> 16,
+          ptr[offset + 2] & 0xFFFF])
+}
+
+// GPU layout sizes: a WalkState is 5 FE (12 words) + seg UInt32 = 64
+// bytes; a staged DPEntry is 4 FE (12 words) = 48 bytes.
+let gpuStateSize = 5 * 12 + 4
+let gpuStateWords = 16
+let gpuDPEntryWords = 12
+let gpuDPEntrySize = 48
 
 func makeBuffer<T>(_ gpu: GPU, _ values: [T]) -> MTLBuffer {
     var copy = values
@@ -154,7 +177,7 @@ func makeBuffer<T>(_ gpu: GPU, _ values: [T]) -> MTLBuffer {
 
 func readFE(_ gpu: GPU, _ buf: MTLBuffer, at index: Int) -> FE {
     let ptr = buf.contents().bindMemory(to: UInt32.self, capacity: buf.length / 4)
-    return FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: index * 5), count: 5)))
+    return unpackFE32(ptr, at: index * 3)
 }
 
 // MARK: - GPU self-tests against the Swift core
@@ -170,7 +193,7 @@ func gpuTestField(_ gpu: GPU) throws {
         (FE(hex: "5555555555555555"), FE(hex: "aaaaaaaaaaaaaaaa")),
     ]
     var aBuf: [UInt32] = [], bBuf: [UInt32] = []
-    for (a, b) in mulPairs { aBuf += a.c; bBuf += b.c }
+    for (a, b) in mulPairs { aBuf += gpuLimbs(a); bBuf += gpuLimbs(b) }
     let out = gpu.buffer(bytes: aBuf.count * 4)
     gpu.run("test_field_mul", buffers: [makeBuffer(gpu, aBuf), makeBuffer(gpu, bBuf), out],
             args: [], threads: mulPairs.count)
@@ -183,7 +206,7 @@ func gpuTestField(_ gpu: GPU) throws {
 
     let invVals: [FE] = [FE(UInt64(2)), FE(UInt64(3)), FE(hex: "123456789abcdef"),
                          FE(hex: "ffffffffffffffffffbe"), FE(hex: "deadbeefcafebabe")]
-    let inBuf = invVals.flatMap { $0.c }
+    let inBuf = invVals.flatMap { gpuLimbs($0) }
     let invOut = gpu.buffer(bytes: inBuf.count * 4)
     gpu.run("test_field_inv", buffers: [makeBuffer(gpu, inBuf), invOut], args: [], threads: invVals.count)
     for (i, a) in invVals.enumerated() {
@@ -197,15 +220,15 @@ func gpuTestField(_ gpu: GPU) throws {
 func gpuTestScalarMul(_ gpu: GPU) throws {
     let scalars: [UInt64] = [1, 2, 3, 123456789, 0x123456789abcdef, 987654321]
     let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
-    let out = gpu.buffer(bytes: scalars.count * 10 * 4)
+    let out = gpu.buffer(bytes: scalars.count * 6 * 4)
     gpu.run("test_scalar_mul",
             buffers: [makeBuffer(gpu, scalars), makeBuffer(gpu, pointLimbs(g)), out],
             args: [], threads: scalars.count)
     for (i, k) in scalars.enumerated() {
         let ptr = out.contents().bindMemory(to: UInt32.self, capacity: out.length / 4)
-        let base = i * 10
-        let got = AffinePoint(x: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5))),
-                              y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5))))
+        let base = i * 6
+        let got = AffinePoint(x: unpackFE32(ptr, at: base),
+                              y: unpackFE32(ptr, at: base + 3))
         let want = AffinePoint.scalarMul(k, g)
         if got != want {
             throw GPUError.mismatch("scalar mul \(k)*G: gpu=\(got) cpu=\(want)")
@@ -223,21 +246,21 @@ func gpuTestAddAffine(_ gpu: GPU) throws {
     var pin: [UInt32] = [], qin: [UInt32] = []
     for z: UInt64 in [1, 2, 3, 12345] {
         let zFE = FE(z)
-        pin += FE.mul(base.x, FE.sq(zFE)).c
-        pin += FE.mul(base.y, FE.mul(FE.sq(zFE), zFE)).c
-        pin += zFE.c
-        qin += target.x.c
-        qin += target.y.c
+        pin += gpuLimbs(FE.mul(base.x, FE.sq(zFE)))
+        pin += gpuLimbs(FE.mul(base.y, FE.mul(FE.sq(zFE), zFE)))
+        pin += gpuLimbs(zFE)
+        qin += gpuLimbs(target.x)
+        qin += gpuLimbs(target.y)
     }
-    let out = gpu.buffer(bytes: 4 * 11 * 4)
+    let out = gpu.buffer(bytes: 4 * 7 * 4)
     gpu.run("test_add_affine", buffers: [makeBuffer(gpu, pin), makeBuffer(gpu, qin), out],
             args: [], threads: 4)
     let ptr = out.contents().bindMemory(to: UInt32.self, capacity: out.length / 4)
     for i in 0..<4 {
         let got = AffinePoint(
-            x: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: i * 11), count: 5))),
-            y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: i * 11 + 5), count: 5))),
-            isInfinity: ptr[i * 11 + 10] != 0)
+            x: unpackFE32(ptr, at: i * 7),
+            y: unpackFE32(ptr, at: i * 7 + 3),
+            isInfinity: ptr[i * 7 + 6] != 0)
         let want = AffinePoint.add(base, target)
         if got != want {
             throw GPUError.mismatch("add_affine z=\([1, 2, 3, 12345][i]): gpu=\(got) want=\(want)")
@@ -327,11 +350,11 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatc
     let target = AffinePoint.scalarMul(secret, g)
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
-    let stateSize = 5 * 20 + 4
+    let stateSize = gpuStateSize
     let states = gpu.buffer(bytes: stateSize * threads)
     gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
             threads: threads)
-    let staging = gpu.buffer(bytes: 80 * 1024)
+    let staging = gpu.buffer(bytes: gpuDPEntrySize * 1024)
     let counter = gpu.buffer(bytes: 4)
     if useBatch {
         precondition(threads % groupSize == 0, "batch invariant: threads \(threads) not a multiple of group \(groupSize)")
@@ -345,12 +368,12 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatc
     }
     let ptr = states.contents().bindMemory(to: UInt32.self, capacity: states.length / 4)
     for tid in 0..<threads {
-        let base = tid * (stateSize / 4)
-        let x = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5)))
-        let y = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5)))
-        let z = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5)))
-        let a = ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5)))
-        let b = ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 20), count: 5)))
+        let base = tid * gpuStateWords
+        let x = unpackFE32(ptr, at: base)
+        let y = unpackFE32(ptr, at: base + 3)
+        let z = unpackFE32(ptr, at: base + 6)
+        let a = unpackModN32(ptr, at: base + 9)
+        let b = unpackModN32(ptr, at: base + 12)
         let zinv = FE.inv(z)
         let zinv2 = FE.sq(zinv)
         let affine = AffinePoint(x: FE.mul(x, zinv2), y: FE.mul(y, FE.mul(zinv2, zinv)))
@@ -377,12 +400,12 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
     let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
-    let stateSize = 5 * 20 + 4
+    let stateSize = gpuStateSize
     let states = gpu.buffer(bytes: stateSize * threads)
     gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
             threads: threads)
     let capacity = 16384
-    let staging = gpu.buffer(bytes: 80 * capacity)
+    let staging = gpu.buffer(bytes: gpuDPEntrySize * capacity)
     let counter = gpu.buffer(bytes: 4)
     var db: [String: (x: FE, y: FE, a: ModN, b: ModN)] = [:]
     var staged = 0
@@ -412,11 +435,11 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
         guard count > 0 else { continue }
         let ptr = staging.contents().bindMemory(to: UInt32.self, capacity: staging.length / 4)
         for idx in 0..<Int(count) {
-            let base = idx * 20
-            let entry = (x: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5))),
-                         y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5))),
-                         a: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5))),
-                         b: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5))))
+            let base = idx * gpuDPEntryWords
+            let entry = (x: unpackFE32(ptr, at: base),
+                         y: unpackFE32(ptr, at: base + 3),
+                         a: unpackModN32(ptr, at: base + 6),
+                         b: unpackModN32(ptr, at: base + 9))
             if !AffinePoint(x: entry.x, y: entry.y).onCurve() {
                 throw GPUError.mismatch("DP staging launch \(launch) idx \(idx): staged point off curve: (\(entry.x), \(entry.y))")
             }
@@ -446,12 +469,12 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
     // Final walk-state invariant after DP restarts.
     let ptr = states.contents().bindMemory(to: UInt32.self, capacity: states.length / 4)
     for tid in 0..<threads {
-        let base = tid * (stateSize / 4)
-        let x = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5)))
-        let y = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5)))
-        let z = FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5)))
-        let a = ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5)))
-        let b = ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 20), count: 5)))
+        let base = tid * gpuStateWords
+        let x = unpackFE32(ptr, at: base)
+        let y = unpackFE32(ptr, at: base + 3)
+        let z = unpackFE32(ptr, at: base + 6)
+        let a = unpackModN32(ptr, at: base + 9)
+        let b = unpackModN32(ptr, at: base + 12)
         guard !z.isZero() else { throw GPUError.mismatch("DP staging: thread \(tid) ended at infinity") }
         let zinv = FE.inv(z)
         let zinv2 = FE.sq(zinv)
@@ -476,7 +499,7 @@ func gpuTestBatchDeterminism(_ gpu: GPU, threads: Int = 32768, steps: Int = 256,
     let target = AffinePoint.scalarMul(UInt64(987654321), g)
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
-    let stateSize = 5 * 20 + 4
+    let stateSize = gpuStateSize
     let capacity = 16384
     var runs: [Data] = []
     var counts: [UInt32] = []
@@ -484,7 +507,7 @@ func gpuTestBatchDeterminism(_ gpu: GPU, threads: Int = 32768, steps: Int = 256,
         let states = gpu.buffer(bytes: stateSize * threads)
         gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
                 threads: threads)
-        let staging = gpu.buffer(bytes: 80 * capacity)
+        let staging = gpu.buffer(bytes: gpuDPEntrySize * capacity)
         let counter = gpu.buffer(bytes: 4)
         var totalCount: UInt32 = 0
         for _ in 1...launches {
@@ -515,11 +538,11 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
 
-    // WalkState: 5 FE (20 bytes each) + seg UInt32 = 108 bytes.
-    let stateSize = 5 * 20 + 4
+    // WalkState: 5 FE (12 bytes each) + seg UInt32 = 64 bytes.
+    let stateSize = gpuStateSize
     let capacity = max(1024, min(1 << 20,
         config.threads * config.stepsPerLaunch * 4 / max(1, 1 << config.kBits)))
-    let staging = gpu.buffer(bytes: 80 * capacity)
+    let staging = gpu.buffer(bytes: gpuDPEntrySize * capacity)
     let counter = gpu.buffer(bytes: 4)
 
     var db: [String: (x: FE, y: FE, a: ModN, b: ModN)] = [:]
@@ -648,11 +671,11 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
         if count > 0 {
             let ptr = staging.contents().bindMemory(to: UInt32.self, capacity: staging.length / 4)
             for idx in 0..<Int(count) {
-                let base = idx * 20
-                let entry = (x: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base), count: 5))),
-                             y: FE(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 5), count: 5))),
-                             a: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 10), count: 5))),
-                             b: ModN(Array(UnsafeBufferPointer(start: ptr.advanced(by: base + 15), count: 5))))
+                let base = idx * gpuDPEntryWords
+                let entry = (x: unpackFE32(ptr, at: base),
+                             y: unpackFE32(ptr, at: base + 3),
+                             a: unpackModN32(ptr, at: base + 6),
+                             b: unpackModN32(ptr, at: base + 9))
                 let key = dpKey(x: entry.x, y: entry.y)
                 if let prev = db[key] {
                     if (prev.a != entry.a || prev.b != entry.b),

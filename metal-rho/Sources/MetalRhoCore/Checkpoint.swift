@@ -26,13 +26,15 @@ public struct CheckpointEntry: Equatable {
 }
 
 /// Serializable snapshot of a `runMetalRho` search: the GPU walk
-/// states (raw 108-byte `WalkState` records, one per thread), the
+/// states (raw 64-byte `WalkState` records, one per thread), the
 /// distinguished-point database, and the counters. Written atomically
 /// (temporary file + rename) so a killed run can resume from the last
 /// complete checkpoint instead of starting over.
 public struct RhoCheckpoint: Equatable {
-    public static let currentVersion: UInt32 = 1
-    public static let stateSize = 5 * 20 + 4 // 5 FE + seg UInt32
+    // Version 2: GPU WalkState uses three base-2^32 limbs per field
+    // element (64-byte records) instead of five base-2^16 limbs.
+    public static let currentVersion: UInt32 = 2
+    public static let stateSize = 5 * 12 + 4 // 5 FE + seg UInt32
 
     public var seed: UInt64
     public var threads: UInt32

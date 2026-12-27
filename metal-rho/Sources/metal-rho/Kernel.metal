@@ -1,44 +1,47 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Field element of F_p, p = 2^80 - 65, as five base-2^16 limbs (LSB first).
-// Mirrors MetalRhoCore.FE exactly; Metal has no 128-bit integer type.
+// Field element of F_p, p = 2^80 - 65, as three base-2^32 limbs (LSB
+// first). The host oracle (MetalRhoCore.FE) still uses base-2^16 limbs;
+// the host packs/unpacks at the GPU boundary. Metal has no 128-bit
+// integer type, but a product of two 32-bit limbs fits in uint64, so
+// fe_mul needs only nine limb products (see the overflow-counting
+// diagonal accumulation there).
 struct FE {
-    uint32_t c[5];
+    uint32_t c[3];
 };
 
-constant uint32_t P_LIMBS[5] = { 0xFFBFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
-constant uint32_t N_LIMBS[5] = { 0x9BABu, 0x0EF7u, 0xFE82u, 0xFFFFu, 0xFFFFu };
+constant uint32_t P_LIMBS[3] = { 0xFFFFFFBFu, 0xFFFFFFFFu, 0x0000FFFFu };
+constant uint32_t N_LIMBS[3] = { 0x0EF79BABu, 0xFFFFFE82u, 0x0000FFFFu };
 
-FE fe_zero() { FE r; for (int i = 0; i < 5; i++) r.c[i] = 0; return r; }
+FE fe_zero() { FE r; for (int i = 0; i < 3; i++) r.c[i] = 0; return r; }
 FE fe_one()  { FE r = fe_zero(); r.c[0] = 1; return r; }
-FE fe_from_u32(uint32_t v) { FE r = fe_zero(); r.c[0] = v & 0xFFFFu; r.c[1] = (v >> 16) & 0xFFFFu; return r; }
+FE fe_from_u32(uint32_t v) { FE r = fe_zero(); r.c[0] = v; return r; }
 FE fe_from_u64(uint64_t v) {
     FE r = fe_zero();
-    r.c[0] = uint32_t(v & 0xFFFFu); r.c[1] = uint32_t((v >> 16) & 0xFFFFu);
-    r.c[2] = uint32_t((v >> 32) & 0xFFFFu); r.c[3] = uint32_t((v >> 48) & 0xFFFFu);
+    r.c[0] = uint32_t(v & 0xFFFFFFFFu); r.c[1] = uint32_t(v >> 32);
     return r;
 }
 
 bool fe_is_zero(FE a) {
-    for (int i = 0; i < 5; i++) if (a.c[i] != 0) return false;
+    for (int i = 0; i < 3; i++) if (a.c[i] != 0) return false;
     return true;
 }
 bool fe_eq(FE a, FE b) {
-    for (int i = 0; i < 5; i++) if (a.c[i] != b.c[i]) return false;
+    for (int i = 0; i < 3; i++) if (a.c[i] != b.c[i]) return false;
     return true;
 }
 bool fe_ge_p(FE a) {
-    for (int i = 4; i >= 0; i--) {
+    for (int i = 2; i >= 0; i--) {
         if (a.c[i] != P_LIMBS[i]) return a.c[i] > P_LIMBS[i];
     }
     return true;
 }
 FE fe_sub_p(FE a) {
     FE r = a; uint64_t borrow = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(r.c[i]) - uint64_t(P_LIMBS[i]) - borrow;
-        r.c[i] = uint32_t(v & 0xFFFFu);
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
         borrow = v >> 63;
     }
     return r;
@@ -46,108 +49,114 @@ FE fe_sub_p(FE a) {
 
 FE fe_add(FE a, FE b) {
     FE r; uint64_t carry = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(a.c[i]) + uint64_t(b.c[i]) + carry;
-        r.c[i] = uint32_t(v & 0xFFFFu);
-        carry = v >> 16;
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+        carry = v >> 32;
     }
-    if (carry != 0) {
-        // Carry out of the top limb is carry * 2^80 ≡ carry * 65.
-        uint64_t small = carry * 65u;
-        uint64_t c2 = small;
-        for (int i = 0; i < 5; i++) {
-            uint64_t v = uint64_t(r.c[i]) + c2;
-            r.c[i] = uint32_t(v & 0xFFFFu);
-            c2 = v >> 16;
-        }
-        if (c2 != 0) {
-            uint64_t c3 = 65u;
-            for (int i = 0; i < 5; i++) {
-                uint64_t v = uint64_t(r.c[i]) + c3;
-                r.c[i] = uint32_t(v & 0xFFFFu);
-                c3 = v >> 16;
-            }
-        }
-    }
+    // Canonical inputs are < 2^80, so the sum is < 2^81 and no carry
+    // out of limb 2 occurs; the loop below reduces it mod p.
+    (void)carry;
     while (fe_ge_p(r)) r = fe_sub_p(r);
     return r;
 }
 
 FE fe_sub(FE a, FE b) {
     FE r; uint64_t borrow = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(a.c[i]) - uint64_t(b.c[i]) - borrow;
-        r.c[i] = uint32_t(v & 0xFFFFu);
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
         borrow = v >> 63;
     }
     if (borrow != 0) {
-        // r == a - b + 2^80; want a - b + p == r - 65 (r >= 66 always).
-        uint64_t sub65 = 65u;
-        for (int i = 0; i < 5; i++) {
-            uint64_t v = uint64_t(r.c[i]) - sub65;
-            r.c[i] = uint32_t(v & 0xFFFFu);
-            sub65 = v >> 63;
+        // r == a - b + 2^96 (mod 2^96); want a - b + p, so add p
+        // (propagating carries) and drop any carry out of limb 2
+        // (that carry is 2^96 ≡ 0 here).
+        uint64_t carry = 0;
+        for (int i = 0; i < 3; i++) {
+            uint64_t v = uint64_t(r.c[i]) + uint64_t(P_LIMBS[i]) + carry;
+            r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+            carry = v >> 32;
         }
     }
     return r;
 }
 
-FE fe_reduce10(uint32_t inLimbs[10]) {
-    uint32_t limbs[10];
-    for (int i = 0; i < 10; i++) limbs[i] = inLimbs[i];
-    for (int fold = 0; fold < 4; fold++) {
-        bool highZero = true;
-        for (int i = 5; i < 10; i++) if (limbs[i] != 0) highZero = false;
-        if (highZero) break;
-        uint32_t high65[5]; uint64_t carry = 0;
-        for (int i = 0; i < 5; i++) {
-            uint64_t v = uint64_t(limbs[5 + i]) * 65u + carry;
-            high65[i] = uint32_t(v & 0xFFFFu);
-            carry = v >> 16;
-        }
-        // Overflow of 65*high (up to 65) is carry * 2^80: fold next pass.
-        uint64_t highCarry = carry;
-        uint32_t out[5]; carry = 0;
-        for (int i = 0; i < 5; i++) {
-            uint64_t v = uint64_t(limbs[i]) + uint64_t(high65[i]) + carry;
-            out[i] = uint32_t(v & 0xFFFFu);
-            carry = v >> 16;
-        }
-        for (int i = 0; i < 5; i++) limbs[i] = out[i];
-        limbs[5] = uint32_t((carry + highCarry) & 0xFFFFu);
-        limbs[6] = limbs[7] = limbs[8] = limbs[9] = 0;
+// Reduce a five-limb product (< 2^160, inputs reduced mod p) using
+// 2^80 ≡ 65: split at 2^80, fold the high part twice, then subtract
+// p once if needed. After the first fold the value is < 2^87 (the
+// high part is < 2^80, times 65), so the second fold leaves a value
+// < 2^80 + 2^29, which needs at most one subtraction of p.
+FE fe_reduce5(uint32_t t[5]) {
+    // Split at 2^80: limb 2 straddles the boundary and limb 3
+    // contributes its low half to high limb 0, etc.
+    uint32_t lows[3] = { t[0], t[1], t[2] & 0xFFFFu };
+    uint32_t highs[3] = { (t[2] >> 16) | ((t[3] & 0xFFFFu) << 16),
+                          (t[3] >> 16) | ((t[4] & 0xFFFFu) << 16),
+                          t[4] >> 16 };
+    uint32_t u[4];
+    uint64_t carry = 0;
+    for (int i = 0; i < 3; i++) {
+        uint64_t v = uint64_t(lows[i]) + 65ull * uint64_t(highs[i]) + carry;
+        u[i] = uint32_t(v & 0xFFFFFFFFu);
+        carry = v >> 32;
     }
+    u[3] = uint32_t(carry); // <= 65
+    uint32_t high2 = (u[2] >> 16) + (u[3] << 16);
     FE r;
-    for (int i = 0; i < 5; i++) r.c[i] = limbs[i];
+    r.c[0] = u[0];
+    r.c[1] = u[1];
+    r.c[2] = u[2] & 0xFFFFu;
+    // 2^80 * high2 ≡ 65 * high2 as a plain small integer: add it
+    // starting at limb 0, then reduce mod p (at most a couple of
+    // subtractions, since the sum is < 2^80 + 2^23).
+    uint64_t add = 65ull * uint64_t(high2);
+    for (int i = 0; i < 3; i++) {
+        uint64_t v = uint64_t(r.c[i]) + add;
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+        add = v >> 32;
+    }
     while (fe_ge_p(r)) r = fe_sub_p(r);
     return r;
 }
 
 FE fe_mul(FE a, FE b) {
-    uint64_t t[10];
-    for (int i = 0; i < 10; i++) t[i] = 0;
-    for (int i = 0; i < 5; i++)
-        for (int j = 0; j < 5; j++)
-            t[i + j] += uint64_t(a.c[i]) * uint64_t(b.c[j]);
-    uint32_t r[10]; uint64_t carry = 0;
-    for (int i = 0; i < 10; i++) {
-        uint64_t v = t[i] + carry;
-        r[i] = uint32_t(v & 0xFFFFu);
-        carry = v >> 16;
+    // Diagonal accumulation with overflow counting: each diagonal has
+    // at most three products < 2^64, so a uint64 accumulator wraps at
+    // most twice; counting wraps gives the exact sum as
+    // ovf * 2^64 + acc. Inputs are reduced, so c[2] < 2^16 and the
+    // final diagonal cannot carry out of limb 4.
+    uint32_t t[5];
+    uint64_t carryIn = 0;
+    for (int k = 0; k < 5; k++) {
+        uint64_t acc = 0, ovf = 0;
+        for (int i = k - 2; i <= k; i++) {
+            if (i < 0 || i > 2) continue;
+            int j = k - i;
+            if (j < 0 || j > 2) continue;
+            uint64_t before = acc;
+            acc += uint64_t(a.c[i]) * uint64_t(b.c[j]);
+            if (acc < before) ovf++;
+        }
+        uint64_t lowSum = (acc & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+        t[k] = uint32_t(lowSum & 0xFFFFFFFFull);
+        carryIn = ovf * 0x100000000ull + (acc >> 32) + (carryIn >> 32)
+                + (lowSum >> 32);
     }
-    return fe_reduce10(r);
+    return fe_reduce5(t);
 }
 
 FE fe_mul_small(FE a, uint32_t k) {
     FE r; uint64_t carry = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(a.c[i]) * uint64_t(k) + carry;
-        r.c[i] = uint32_t(v & 0xFFFFu);
-        carry = v >> 16;
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+        carry = v >> 32;
     }
+    // carry * 2^96 ≡ carry * 65 * 2^16 (only reached for k <= 8, so
+    // carry <= 8 and the fold is a single small addition).
     if (carry != 0) {
-        // carry * 2^80 ≡ carry * 65 (only reached for k <= 8).
-        FE addend = fe_from_u32(uint32_t(carry * 65u));
+        FE addend = fe_from_u64(carry * 65ull * 65536ull);
         r = fe_add(r, addend);
     }
     while (fe_ge_p(r)) r = fe_sub_p(r);
@@ -158,8 +167,8 @@ FE fe_sq(FE a) { return fe_mul(a, a); }
 
 FE fe_pow(FE base, FE exp) {
     FE result = fe_one();
-    for (int i = 4; i >= 0; i--) {
-        for (int bit = 15; bit >= 0; bit--) {
+    for (int i = 2; i >= 0; i--) {
+        for (int bit = 31; bit >= 0; bit--) {
             result = fe_sq(result);
             if (((exp.c[i] >> bit) & 1u) != 0) result = fe_mul(result, base);
         }
@@ -169,42 +178,42 @@ FE fe_pow(FE base, FE exp) {
 
 FE fe_inv(FE a) {
     FE exp; // p - 2 = 2^80 - 67
-    exp.c[0] = 0xFFBDu; exp.c[1] = exp.c[2] = exp.c[3] = exp.c[4] = 0xFFFFu;
+    exp.c[0] = 0xFFFFFFBDu; exp.c[1] = 0xFFFFFFFFu; exp.c[2] = 0x0000FFFFu;
     return fe_pow(a, exp);
 }
 
 // ---- mod-n coefficient arithmetic (add 1 / double only) ----
 bool mn_ge_n(FE a) {
-    for (int i = 4; i >= 0; i--) {
+    for (int i = 2; i >= 0; i--) {
         if (a.c[i] != N_LIMBS[i]) return a.c[i] > N_LIMBS[i];
     }
     return true;
 }
 FE mn_sub_n(FE a) {
     FE r = a; uint64_t borrow = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(r.c[i]) - uint64_t(N_LIMBS[i]) - borrow;
-        r.c[i] = uint32_t(v & 0xFFFFu);
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
         borrow = v >> 63;
     }
     return r;
 }
 FE mn_add_one(FE a) {
     FE r = a; uint64_t carry = 1;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(r.c[i]) + carry;
-        r.c[i] = uint32_t(v & 0xFFFFu);
-        carry = v >> 16;
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+        carry = v >> 32;
     }
     if (carry != 0 || mn_ge_n(r)) r = mn_sub_n(r);
     return r;
 }
 FE mn_double(FE a) {
     FE r; uint64_t carry = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(a.c[i]) * 2u + carry;
-        r.c[i] = uint32_t(v & 0xFFFFu);
-        carry = v >> 16;
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+        carry = v >> 32;
     }
     if (carry != 0 || mn_ge_n(r)) r = mn_sub_n(r);
     return r;
@@ -315,18 +324,18 @@ kernel void test_field_mul(device const uint32_t* inA [[buffer(0)]],
                            device uint32_t* out [[buffer(2)]],
                            uint gid [[thread_position_in_grid]]) {
     FE a, b;
-    for (int i = 0; i < 5; i++) { a.c[i] = inA[gid * 5 + i]; b.c[i] = inB[gid * 5 + i]; }
+    for (int i = 0; i < 3; i++) { a.c[i] = inA[gid * 3 + i]; b.c[i] = inB[gid * 3 + i]; }
     FE r = fe_mul(a, b);
-    for (int i = 0; i < 5; i++) out[gid * 5 + i] = r.c[i];
+    for (int i = 0; i < 3; i++) out[gid * 3 + i] = r.c[i];
 }
 
 kernel void test_field_inv(device const uint32_t* inA [[buffer(0)]],
                            device uint32_t* out [[buffer(1)]],
                            uint gid [[thread_position_in_grid]]) {
     FE a;
-    for (int i = 0; i < 5; i++) a.c[i] = inA[gid * 5 + i];
+    for (int i = 0; i < 3; i++) a.c[i] = inA[gid * 3 + i];
     FE r = fe_inv(a);
-    for (int i = 0; i < 5; i++) out[gid * 5 + i] = r.c[i];
+    for (int i = 0; i < 3; i++) out[gid * 3 + i] = r.c[i];
 }
 
 kernel void test_scalar_mul(device const uint64_t* scalars [[buffer(0)]],
@@ -334,45 +343,45 @@ kernel void test_scalar_mul(device const uint64_t* scalars [[buffer(0)]],
                             device uint32_t* out [[buffer(2)]],
                             uint gid [[thread_position_in_grid]]) {
     FE x, y;
-    for (int i = 0; i < 5; i++) { x.c[i] = point[i]; y.c[i] = point[5 + i]; }
+    for (int i = 0; i < 3; i++) { x.c[i] = point[i]; y.c[i] = point[3 + i]; }
     JPoint r = scalar_mul_u64(scalars[gid], j_from_affine(x, y));
     FE zinv = fe_inv(r.Z);
     FE zinv2 = fe_sq(zinv);
     FE ax = fe_mul(r.X, zinv2);
     FE ay = fe_mul(r.Y, fe_mul(zinv2, zinv));
-    for (int i = 0; i < 5; i++) { out[gid * 10 + i] = ax.c[i]; out[gid * 10 + 5 + i] = ay.c[i]; }
+    for (int i = 0; i < 3; i++) { out[gid * 6 + i] = ax.c[i]; out[gid * 6 + 3 + i] = ay.c[i]; }
 }
 
-// Input per thread: Jacobian p (3 FE = 15 uint32) at buffer 0, affine q
-// (2 FE = 10 uint32) at buffer 1. Output: affine x (5), y (5), and an
-// infinity flag at buffer 2 (11 uint32).
+// Input per thread: Jacobian p (3 FE = 9 uint32) at buffer 0, affine q
+// (2 FE = 6 uint32) at buffer 1. Output: affine x (3), y (3), and an
+// infinity flag at buffer 2 (7 uint32).
 kernel void test_add_affine(device const uint32_t* pin [[buffer(0)]],
                             device const uint32_t* qin [[buffer(1)]],
                             device uint32_t* out [[buffer(2)]],
                             uint gid [[thread_position_in_grid]]) {
     FE px, py, pz, qx, qy;
-    for (int i = 0; i < 5; i++) {
-        px.c[i] = pin[gid * 15 + i];
-        py.c[i] = pin[gid * 15 + 5 + i];
-        pz.c[i] = pin[gid * 15 + 10 + i];
-        qx.c[i] = qin[gid * 10 + i];
-        qy.c[i] = qin[gid * 10 + 5 + i];
+    for (int i = 0; i < 3; i++) {
+        px.c[i] = pin[gid * 9 + i];
+        py.c[i] = pin[gid * 9 + 3 + i];
+        pz.c[i] = pin[gid * 9 + 6 + i];
+        qx.c[i] = qin[gid * 6 + i];
+        qy.c[i] = qin[gid * 6 + 3 + i];
     }
     JPoint r = j_add_affine(JPoint{ px, py, pz }, qx, qy);
     if (j_is_inf(r)) {
-        for (int i = 0; i < 10; i++) out[gid * 11 + i] = 0;
-        out[gid * 11 + 10] = 1;
+        for (int i = 0; i < 6; i++) out[gid * 7 + i] = 0;
+        out[gid * 7 + 6] = 1;
         return;
     }
     FE zinv = fe_inv(r.Z);
     FE zinv2 = fe_sq(zinv);
     FE ax = fe_mul(r.X, zinv2);
     FE ay = fe_mul(r.Y, fe_mul(zinv2, zinv));
-    for (int i = 0; i < 5; i++) {
-        out[gid * 11 + i] = ax.c[i];
-        out[gid * 11 + 5 + i] = ay.c[i];
+    for (int i = 0; i < 3; i++) {
+        out[gid * 7 + i] = ax.c[i];
+        out[gid * 7 + 3 + i] = ay.c[i];
     }
-    out[gid * 11 + 10] = 0;
+    out[gid * 7 + 6] = 0;
 }
 
 // ---- rho walk ----
@@ -394,9 +403,9 @@ kernel void init_walks(device WalkState* states [[buffer(0)]],
                        constant uint64_t& seed [[buffer(3)]],
                        uint gid [[thread_position_in_grid]]) {
     FE gx, gy, qx, qy;
-    for (int i = 0; i < 5; i++) {
-        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[5 + i];
-        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[5 + i];
+    for (int i = 0; i < 3; i++) {
+        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
+        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
     }
     uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull);
     uint64_t s = splitmix64(state).value;
@@ -413,13 +422,12 @@ kernel void init_walks(device WalkState* states [[buffer(0)]],
 bool is_distinguished(FE x, uint32_t k) {
     // True iff x < 2^(80-k): the top k bits are zero.
     uint32_t remaining = 80 - k;
-    for (int i = 4; i >= 0; i--) {
-        int base = i * 16;
+    for (int i = 2; i >= 0; i--) {
+        int base = i * 32;
         if (base >= int(remaining)) {
             if (x.c[i] != 0) return false;
-        } else if (base + 16 > int(remaining)) {
-            uint32_t mask = (remaining - uint32_t(base) >= 16)
-                ? 0xFFFFu : ((1u << (remaining - uint32_t(base))) - 1u);
+        } else if (base + 32 > int(remaining)) {
+            uint32_t mask = (1u << (remaining - uint32_t(base))) - 1u;
             if ((x.c[i] & ~mask) != 0) return false;
         }
     }
@@ -437,9 +445,9 @@ kernel void walk(device WalkState* states [[buffer(0)]],
                  constant uint32_t& stagingCapacity [[buffer(8)]],
                  uint gid [[thread_position_in_grid]]) {
     FE gx, gy, qx, qy;
-    for (int i = 0; i < 5; i++) {
-        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[5 + i];
-        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[5 + i];
+    for (int i = 0; i < 3; i++) {
+        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
+        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
     }
     JPoint g = j_from_affine(gx, gy);
     JPoint target = j_from_affine(qx, qy);
@@ -488,9 +496,9 @@ kernel void walk(device WalkState* states [[buffer(0)]],
             seg++;
             continue;
         }
-        // x mod 3 from the affine x: x = sum c[i] * 2^(16i); 2^16 ≡ 1 (mod 3).
+        // x mod 3 from the affine x: x = sum c[i] * 2^(32i); 2^32 ≡ 1 (mod 3).
         uint32_t mod3 = 0;
-        for (int i = 0; i < 5; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
+        for (int i = 0; i < 3; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
         if (mod3 == 0) {
             cur = j_add_affine(cur, gx, gy);
             a = mn_add_one(a);
@@ -528,9 +536,9 @@ kernel void walk_batch(device WalkState* states [[buffer(0)]],
                        uint gid [[thread_position_in_grid]],
                        uint tid [[thread_position_in_threadgroup]]) {
     FE gx, gy, qx, qy;
-    for (int i = 0; i < 5; i++) {
-        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[5 + i];
-        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[5 + i];
+    for (int i = 0; i < 3; i++) {
+        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
+        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
     }
     JPoint cur = JPoint{ states[gid].X, states[gid].Y, states[gid].Z };
     FE a = states[gid].a;
@@ -606,7 +614,7 @@ kernel void walk_batch(device WalkState* states [[buffer(0)]],
             continue;
         }
         uint32_t mod3 = 0;
-        for (int i = 0; i < 5; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
+        for (int i = 0; i < 3; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
         if (mod3 == 0) {
             cur = j_add_affine(cur, gx, gy);
             a = mn_add_one(a);
