@@ -336,7 +336,7 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, secret:
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
     let stateSize = gpuStateSize
-    let walks = 8 * threads
+    let walks = 16 * threads
     let states = gpu.buffer(bytes: stateSize * walks)
     gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
             threads: walks)
@@ -379,7 +379,7 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
     let stateSize = gpuStateSize
-    let walks = 8 * threads
+    let walks = 16 * threads
     let states = gpu.buffer(bytes: stateSize * walks)
     gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
             threads: walks)
@@ -469,8 +469,8 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
     let qBuf = makeBuffer(gpu, pointLimbs(target))
 
     // WalkState: 5 FE (12 bytes each) + seg UInt32 = 64 bytes.
-    // walk runs 8 walks per thread.
-    let walkCount = 8 * config.threads
+    // walk runs 16 walks per thread.
+    let walkCount = 16 * config.threads
     let stateSize = gpuStateSize
     let capacity = max(1024, min(1 << 20,
         walkCount * config.stepsPerLaunch * 4 / max(1, 1 << config.kBits)))

@@ -538,11 +538,11 @@ kernel void walk(device WalkState* states [[buffer(0)]],
         gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
         qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
     }
-    const uint base = gid * 8;
-    JPoint cur[8];
-    FE a[8], b[8];
-    uint32_t seg[8];
-    for (uint i = 0; i < 8; i++) {
+    const uint base = gid * 16;
+    JPoint cur[16];
+    FE a[16], b[16];
+    uint32_t seg[16];
+    for (uint i = 0; i < 16; i++) {
         cur[i] = JPoint{ states[base + i].X, states[base + i].Y, states[base + i].Z };
         a[i] = states[base + i].a;
         b[i] = states[base + i].b;
@@ -551,28 +551,28 @@ kernel void walk(device WalkState* states [[buffer(0)]],
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
         // Restart infinities first so every Z below is nonzero.
-        for (uint i = 0; i < 8; i++) {
+        for (uint i = 0; i < 16; i++) {
             while (j_is_inf(cur[i])) {
                 RestartResult r = make_restart(seed, base + i, seg[i], gx, gy, qx, qy);
                 cur[i] = r.p; a[i] = r.a; b[i] = r.b; seg[i] = r.seg;
             }
         }
-        // Montgomery batch inversion of the eight Z values.
-        FE pref[8], suff[8];
+        // Montgomery batch inversion of the sixteen Z values.
+        FE pref[16], suff[16];
         pref[0] = cur[0].Z;
-        for (uint i = 1; i < 8; i++) pref[i] = fe_mul(pref[i - 1], cur[i].Z);
-        suff[7] = cur[7].Z;
-        for (int i = 6; i >= 0; i--) suff[i] = fe_mul(suff[i + 1], cur[i].Z);
-        FE invTotal = fe_inv(pref[7]);
-        FE zinv[8], zinv2[8], x[8];
-        for (uint i = 0; i < 8; i++) {
+        for (uint i = 1; i < 16; i++) pref[i] = fe_mul(pref[i - 1], cur[i].Z);
+        suff[15] = cur[15].Z;
+        for (int i = 14; i >= 0; i--) suff[i] = fe_mul(suff[i + 1], cur[i].Z);
+        FE invTotal = fe_inv(pref[15]);
+        FE zinv[16], zinv2[16], x[16];
+        for (uint i = 0; i < 16; i++) {
             FE prefEx = (i == 0) ? fe_one() : pref[i - 1];
-            FE suffEx = (i == 7) ? fe_one() : suff[i + 1];
+            FE suffEx = (i == 15) ? fe_one() : suff[i + 1];
             zinv[i] = fe_mul(fe_mul(invTotal, prefEx), suffEx);
             zinv2[i] = fe_sq(zinv[i]);
             x[i] = fe_mul(cur[i].X, zinv2[i]);
         }
-        for (uint i = 0; i < 8; i++) {
+        for (uint i = 0; i < 16; i++) {
             if (is_distinguished(x[i], kBits)) {
                 uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
                 if (idx < stagingCapacity) {
@@ -600,7 +600,7 @@ kernel void walk(device WalkState* states [[buffer(0)]],
             }
         }
     }
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < 16; i++) {
         states[base + i].X = cur[i].X;
         states[base + i].Y = cur[i].Y;
         states[base + i].Z = cur[i].Z;
