@@ -26,8 +26,6 @@ struct SmallConfig {
     var stepsPerLaunch: Int = 32
     var kBits: Int = 8
     var seed: UInt64 = 0xC0FFEE
-    var useBatch: Bool = false
-    var groupSize: Int = 32
     var maxLaunches: Int = 100_000
 }
 
@@ -90,13 +88,9 @@ func gpuTestSmallWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32) th
     for stepCount in [0, 1, 2, 3, 4, 5, 8, 16, steps] {
         try checkSmallWalkInvariant(gpu, threads: threads, steps: stepCount)
     }
-    // Batch variant at group 128 (4 warps): exposes scan-barrier races
-    // that a single-warp group cannot.
-    try checkSmallWalkInvariant(gpu, threads: 128, steps: 64, useBatch: true, groupSize: 128)
-    print("GPU small walk_batch invariant (group 128): PASS")
 }
 
-func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int, useBatch: Bool = false, groupSize: Int = 32) throws {
+func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int) throws {
     let g = SmallPoint.generator()
     let secret: UInt64 = 987654321
     let target = SmallPoint.scalarMul(secret, g)
@@ -107,16 +101,9 @@ func checkSmallWalkInvariant(_ gpu: GPU, threads: Int, steps: Int, useBatch: Boo
                  threads: threads)
     let staging = gpu.buffer(bytes: 32 * 1024)
     let counter = gpu.buffer(bytes: 4)
-    if useBatch {
-        precondition(threads % groupSize == 0, "small batch invariant: threads \(threads) not a multiple of group \(groupSize)")
-        gpu.runSmall("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
-                     args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024), UInt32(groupSize)],
-                     threads: threads, groupSize: groupSize)
-    } else {
-        gpu.runSmall("walk", buffers: [states, gBuf, qBuf, staging, counter],
-                     args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
-                     threads: threads)
-    }
+    gpu.runSmall("walk", buffers: [states, gBuf, qBuf, staging, counter],
+                 args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
+                 threads: threads)
     let ptr = states.contents().bindMemory(to: UInt64.self, capacity: states.length / 8)
     for tid in 0..<threads {
         let base = tid * 6
@@ -144,7 +131,6 @@ func runSmallRho(gpu: GPU, secret: UInt64, config: SmallConfig) throws -> (found
     precondition(target != SmallPoint(x: g.x, y: SmallCurve.neg(g.y)), "secret is q-1 (target is -G)")
     let gBuf = makeBuffer(gpu, [g.x, g.y])
     let qBuf = makeBuffer(gpu, [target.x, target.y])
-    precondition(config.threads % config.groupSize == 0 || !config.useBatch)
     let states = gpu.buffer(bytes: 48 * config.threads)
     gpu.runSmall("init_walks", buffers: [states, gBuf, qBuf], args: [config.seed],
                  threads: config.threads)
@@ -160,20 +146,11 @@ func runSmallRho(gpu: GPU, secret: UInt64, config: SmallConfig) throws -> (found
         launches += 1
         var zero: UInt32 = 0
         memcpy(counter.contents(), &zero, 4)
-        if config.useBatch {
-            gpu.runSmall("walk_batch",
-                         buffers: [states, gBuf, qBuf, staging, counter],
-                         args: [config.seed, UInt32(config.stepsPerLaunch),
-                                UInt32(config.kBits), UInt32(capacity),
-                                UInt32(config.groupSize)],
-                         threads: config.threads, groupSize: config.groupSize)
-        } else {
-            gpu.runSmall("walk",
-                         buffers: [states, gBuf, qBuf, staging, counter],
-                         args: [config.seed, UInt32(config.stepsPerLaunch),
-                                UInt32(config.kBits), UInt32(capacity)],
-                         threads: config.threads)
-        }
+        gpu.runSmall("walk",
+                     buffers: [states, gBuf, qBuf, staging, counter],
+                     args: [config.seed, UInt32(config.stepsPerLaunch),
+                            UInt32(config.kBits), UInt32(capacity)],
+                     threads: config.threads)
         totalSteps += UInt64(config.threads * config.stepsPerLaunch)
         var count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
         // Kernel increments the counter even when idx >= capacity

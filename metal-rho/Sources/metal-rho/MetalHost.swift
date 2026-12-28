@@ -98,7 +98,7 @@ final class GPU {
     }
 
     func run(_ name: String, buffers: [MTLBuffer], args: [Any], threads: Int,
-             groupSize: Int? = nil, pipelineState: MTLComputePipelineState? = nil) {
+             pipelineState: MTLComputePipelineState? = nil) {
         let cmd = queue.makeCommandBuffer()!
         let enc = cmd.makeComputeCommandEncoder()!
         enc.setComputePipelineState(pipelineState ?? pipeline(name))
@@ -114,20 +114,14 @@ final class GPU {
             default: fatalError("unsupported kernel arg")
             }
         }
+        // Largest power-of-two threadgroup that fits the pipeline
+        // limit and divides the thread count (maxTotalThreadsPer-
+        // Threadgroup need not divide `threads`, e.g. 448).
         let maxThreads = (pipelineState ?? pipeline(name)).maxTotalThreadsPerThreadgroup
-        let group: Int
-        if let groupSize {
-            group = groupSize
-        } else {
-            // Largest power-of-two threadgroup that fits the pipeline
-            // limit and divides the thread count (maxTotalThreadsPer-
-            // Threadgroup need not divide `threads`, e.g. 448).
-            var g = 1
-            let cap = maxThreads > 0 ? maxThreads : 32
-            while g * 2 <= cap { g *= 2 }
-            while threads % g != 0 { g /= 2 }
-            group = g
-        }
+        var group = 1
+        let cap = maxThreads > 0 ? maxThreads : 32
+        while group * 2 <= cap { group *= 2 }
+        while threads % group != 0 { group /= 2 }
         precondition(threads % group == 0, "thread count \(threads) not a multiple of group \(group)")
         enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: group, height: 1, depth: 1))
@@ -136,10 +130,9 @@ final class GPU {
         cmd.waitUntilCompleted()
     }
 
-    func runSmall(_ name: String, buffers: [MTLBuffer], args: [Any], threads: Int,
-                  groupSize: Int? = nil) {
+    func runSmall(_ name: String, buffers: [MTLBuffer], args: [Any], threads: Int) {
         run(name, buffers: buffers, args: args, threads: threads,
-            groupSize: groupSize, pipelineState: smallPipeline(name))
+            pipelineState: smallPipeline(name))
     }
 
 }
@@ -278,14 +271,6 @@ struct RhoConfig {
     var maxLaunches: Int = Int.max
     var maxSeconds: Double? = nil
     var progressEvery: Int = 100
-    /// Batch-inversion walk (walk_batch). nil = auto: use it when the
-    /// thread count is a multiple of 32, else fall back to walk.
-    var useBatch: Bool? = nil
-    /// Threadgroup size for walk_batch (power of two, <= 256); default 128.
-    /// Measured best on the M2 Max; smaller groups are slower than the
-    /// single-walk kernel because one lane's Fermat inversion
-    /// serializes the threadgroup at every step.
-    var groupSize: Int = 128
     /// Checkpoint file. When set, state is saved every
     /// `checkpointEveryLaunches` launches (and on graceful exit /
     /// interrupt), and an existing file is auto-resumed unless
@@ -345,29 +330,23 @@ func solveCollision(_ prev: (a: ModN, b: ModN), _ entry: (a: ModN, b: ModN)) -> 
 /// every thread's affine point equals a*G + b*Q for its coefficients.
 /// This validates the GPU step function, coefficient updates, and
 /// affine-x partition without needing a sqrt(n) collision.
-func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatch: Bool = false, secret: UInt64 = 987654321, groupSize: Int = 32) throws {
+func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, secret: UInt64 = 987654321) throws {
     let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
     let target = AffinePoint.scalarMul(secret, g)
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
     let stateSize = gpuStateSize
-    let states = gpu.buffer(bytes: stateSize * threads)
+    let walks = 8 * threads
+    let states = gpu.buffer(bytes: stateSize * walks)
     gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
-            threads: threads)
+            threads: walks)
     let staging = gpu.buffer(bytes: gpuDPEntrySize * 1024)
     let counter = gpu.buffer(bytes: 4)
-    if useBatch {
-        precondition(threads % groupSize == 0, "batch invariant: threads \(threads) not a multiple of group \(groupSize)")
-        gpu.run("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
-                args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024), UInt32(groupSize)],
-                threads: threads, groupSize: groupSize)
-    } else {
-        gpu.run("walk", buffers: [states, gBuf, qBuf, staging, counter],
-                args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
-                threads: threads)
-    }
+    gpu.run("walk", buffers: [states, gBuf, qBuf, staging, counter],
+            args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(30), UInt32(1024)],
+            threads: threads)
     let ptr = states.contents().bindMemory(to: UInt32.self, capacity: states.length / 4)
-    for tid in 0..<threads {
+    for tid in 0..<walks {
         let base = tid * gpuStateWords
         let x = unpackFE32(ptr, at: base)
         let y = unpackFE32(ptr, at: base + 3)
@@ -395,15 +374,15 @@ func gpuTestWalkInvariant(_ gpu: GPU, threads: Int = 8, steps: Int = 32, useBatc
 /// exercises the DP staging path that `gpuTestWalkInvariant` misses
 /// (it uses k=30, so no distinguished points are ever staged).
 func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps: Int = 256,
-                      kBits: Int = 8, launches: Int = 100,
-                      useBatch: Bool = true, groupSize: Int = 128) throws {
+                      kBits: Int = 8, launches: Int = 100) throws {
     let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
     let gBuf = makeBuffer(gpu, pointLimbs(g))
     let qBuf = makeBuffer(gpu, pointLimbs(target))
     let stateSize = gpuStateSize
-    let states = gpu.buffer(bytes: stateSize * threads)
+    let walks = 8 * threads
+    let states = gpu.buffer(bytes: stateSize * walks)
     gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
-            threads: threads)
+            threads: walks)
     let capacity = 16384
     let staging = gpu.buffer(bytes: gpuDPEntrySize * capacity)
     let counter = gpu.buffer(bytes: 4)
@@ -414,19 +393,10 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
     for launch in 1...launches {
         var zero: UInt32 = 0
         memcpy(counter.contents(), &zero, 4)
-        if useBatch {
-            precondition(threads % groupSize == 0,
-                         "DP staging: threads \(threads) not a multiple of group \(groupSize)")
-            gpu.run("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
-                    args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
-                           UInt32(capacity), UInt32(groupSize)],
-                    threads: threads, groupSize: groupSize)
-        } else {
-            gpu.run("walk", buffers: [states, gBuf, qBuf, staging, counter],
-                    args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
-                           UInt32(capacity)],
-                    threads: threads)
-        }
+        gpu.run("walk", buffers: [states, gBuf, qBuf, staging, counter],
+                args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
+                       UInt32(capacity)],
+                threads: threads)
         let count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
         guard count <= UInt32(capacity) else {
             throw GPUError.mismatch("DP staging launch \(launch): count \(count) exceeds capacity \(capacity)")
@@ -468,7 +438,7 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
     }
     // Final walk-state invariant after DP restarts.
     let ptr = states.contents().bindMemory(to: UInt32.self, capacity: states.length / 4)
-    for tid in 0..<threads {
+    for tid in 0..<walks {
         let base = tid * gpuStateWords
         let x = unpackFE32(ptr, at: base)
         let y = unpackFE32(ptr, at: base + 3)
@@ -485,47 +455,7 @@ func gpuTestDPStaging(_ gpu: GPU, target: AffinePoint, threads: Int = 128, steps
             throw GPUError.mismatch("DP staging final state thread \(tid): got \(affine), want \(want)")
         }
     }
-    print("DP staging (\(useBatch ? "batch group \(groupSize)" : "single"), \(launches) launches): \(staged) staged, \(db.count) in DB, \(identicalDupes) identical duplicates, \(solvedDupes) genuine collisions")
-}
-
-/// Determinism check for `walk_batch`: the same seed, thread count,
-/// and launch count must always produce identical final walk states
-/// and DP counts. The pre-d1483e8 single-barrier scan race made the
-/// kernel nondeterministic (corrupting Z inversions), which silently
-/// degraded a production run; this catches a recurrence.
-func gpuTestBatchDeterminism(_ gpu: GPU, threads: Int = 32768, steps: Int = 256,
-                             kBits: Int = 20, launches: Int = 200) throws {
-    let g = AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY)
-    let target = AffinePoint.scalarMul(UInt64(987654321), g)
-    let gBuf = makeBuffer(gpu, pointLimbs(g))
-    let qBuf = makeBuffer(gpu, pointLimbs(target))
-    let stateSize = gpuStateSize
-    let capacity = 16384
-    var runs: [Data] = []
-    var counts: [UInt32] = []
-    for _ in 0..<2 {
-        let states = gpu.buffer(bytes: stateSize * threads)
-        gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [UInt64(0xC0FFEE)],
-                threads: threads)
-        let staging = gpu.buffer(bytes: gpuDPEntrySize * capacity)
-        let counter = gpu.buffer(bytes: 4)
-        var totalCount: UInt32 = 0
-        for _ in 1...launches {
-            var zero: UInt32 = 0
-            memcpy(counter.contents(), &zero, 4)
-            gpu.run("walk_batch", buffers: [states, gBuf, qBuf, staging, counter],
-                    args: [UInt64(0xC0FFEE), UInt32(steps), UInt32(kBits),
-                           UInt32(capacity), UInt32(128)],
-                    threads: threads, groupSize: 128)
-            totalCount += counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
-        }
-        runs.append(Data(bytes: states.contents(), count: states.length))
-        counts.append(totalCount)
-    }
-    guard runs[0] == runs[1], counts[0] == counts[1] else {
-        throw GPUError.mismatch("walk_batch nondeterministic: DP counts \(counts), final states differ")
-    }
-    print("GPU walk_batch determinism (\(threads) threads, \(launches) launches, \(counts[0]) DPs): PASS")
+    print("DP staging (\(launches) launches): \(staged) staged, \(db.count) in DB, \(identicalDupes) identical duplicates, \(solvedDupes) genuine collisions")
 }
 
 /// Run distinguished-point Pollard rho on the GPU until a verified
@@ -539,9 +469,11 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
     let qBuf = makeBuffer(gpu, pointLimbs(target))
 
     // WalkState: 5 FE (12 bytes each) + seg UInt32 = 64 bytes.
+    // walk runs 8 walks per thread.
+    let walkCount = 8 * config.threads
     let stateSize = gpuStateSize
     let capacity = max(1024, min(1 << 20,
-        config.threads * config.stepsPerLaunch * 4 / max(1, 1 << config.kBits)))
+        walkCount * config.stepsPerLaunch * 4 / max(1, 1 << config.kBits)))
     let staging = gpu.buffer(bytes: gpuDPEntrySize * capacity)
     let counter = gpu.buffer(bytes: 4)
 
@@ -579,14 +511,14 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
             print("resumed from \(path): launch \(launches), \(totalSteps) steps, \(db.count) distinguished points in DB")
         } else {
             if config.freshStart { try? FileManager.default.removeItem(atPath: path) }
-            states = gpu.buffer(bytes: stateSize * config.threads)
+            states = gpu.buffer(bytes: stateSize * walkCount)
             gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [config.seed],
-                    threads: config.threads)
+                    threads: walkCount)
         }
     } else {
-        states = gpu.buffer(bytes: stateSize * config.threads)
+        states = gpu.buffer(bytes: stateSize * walkCount)
         gpu.run("init_walks", buffers: [states, gBuf, qBuf], args: [config.seed],
-                threads: config.threads)
+                threads: walkCount)
     }
     let sessionStart = Date()
     let sessionStartSteps = totalSteps
@@ -598,7 +530,7 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
         let ck = RhoCheckpoint(seed: config.seed, threads: UInt32(config.threads),
                                stepsPerLaunch: UInt32(config.stepsPerLaunch),
                                kBits: UInt32(config.kBits),
-                               groupSize: UInt32(config.groupSize),
+                               groupSize: 0,
                                targetX: target.x, totalSteps: totalSteps,
                                launches: UInt64(launches), dpSeen: UInt64(dpSeen),
                                states: Data(bytes: states.contents(), count: states.length),
@@ -631,33 +563,12 @@ func runMetalRho(gpu: GPU, target: AffinePoint, config: RhoConfig) throws -> Rho
         // Reset the staging counter (host-side, shared memory).
         var zero: UInt32 = 0
         memcpy(counter.contents(), &zero, 4)
-        let useBatch = config.useBatch ?? (config.threads >= 32 && config.threads % 32 == 0)
-        if useBatch {
-            // Use the requested group size when it is a power of two
-            // dividing the thread count; otherwise fall back to the
-            // largest such size <= 128 (best measured throughput).
-            var group = config.groupSize
-            if group < 1 || group > 256 || (group & (group - 1)) != 0
-                || config.threads % group != 0 {
-                group = 1
-                while group * 2 <= 128 && config.threads % (group * 2) == 0 {
-                    group *= 2
-                }
-            }
-            gpu.run("walk_batch",
-                    buffers: [states, gBuf, qBuf, staging, counter],
-                    args: [config.seed, UInt32(config.stepsPerLaunch),
-                           UInt32(config.kBits), UInt32(capacity),
-                           UInt32(group)],
-                    threads: config.threads, groupSize: group)
-        } else {
-            gpu.run("walk",
-                    buffers: [states, gBuf, qBuf, staging, counter],
-                    args: [config.seed, UInt32(config.stepsPerLaunch),
-                           UInt32(config.kBits), UInt32(capacity)],
-                    threads: config.threads)
-        }
-        totalSteps += UInt64(config.threads * config.stepsPerLaunch)
+        gpu.run("walk",
+                buffers: [states, gBuf, qBuf, staging, counter],
+                args: [config.seed, UInt32(config.stepsPerLaunch),
+                       UInt32(config.kBits), UInt32(capacity)],
+                threads: config.threads)
+        totalSteps += UInt64(walkCount * config.stepsPerLaunch)
 
         var count = counter.contents().bindMemory(to: UInt32.self, capacity: 1).pointee
         // The kernel increments the counter even when idx >= capacity

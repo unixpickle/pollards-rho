@@ -335,6 +335,18 @@ SMResult splitmix64(uint64_t state) {
     return SMResult{ state, z ^ (z >> 31) };
 }
 
+struct RestartResult { JPoint p; FE a, b; uint32_t seg; };
+RestartResult make_restart(uint64_t seed, uint index, uint32_t seg,
+                           FE gx, FE gy, FE qx, FE qy) {
+    uint64_t state = seed ^ (uint64_t(index + 1) * 0x9E3779B97F4A7C15ull)
+                     ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
+    uint64_t s = splitmix64(state).value;
+    if (s == 0) s = 1;
+    return RestartResult{ make_start(s, j_from_affine(gx, gy),
+                                     j_from_affine(qx, qy)),
+                          fe_from_u64(s), fe_from_u64(s), seg + 1 };
+}
+
 // ---- test kernels ----
 
 kernel void test_field_mul(device const uint32_t* inA [[buffer(0)]],
@@ -452,6 +464,10 @@ bool is_distinguished(FE x, uint32_t k) {
     return true;
 }
 
+// Eight walks per thread: each step batch-inverts the eight Z values
+// with Montgomery's trick (prefix/suffix products, one fe_inv of the
+// product), instead of one fe_inv per walk. No threadgroup barriers
+// are needed -- the batch is entirely within one thread.
 kernel void walk(device WalkState* states [[buffer(0)]],
                  device const uint32_t* gLimbs [[buffer(1)]],
                  device const uint32_t* qLimbs [[buffer(2)]],
@@ -467,188 +483,74 @@ kernel void walk(device WalkState* states [[buffer(0)]],
         gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
         qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
     }
-    JPoint g = j_from_affine(gx, gy);
-    JPoint target = j_from_affine(qx, qy);
-    JPoint cur = JPoint{ states[gid].X, states[gid].Y, states[gid].Z };
-    FE a = states[gid].a;
-    FE b = states[gid].b;
-    uint32_t seg = states[gid].seg;
+    const uint base = gid * 8;
+    JPoint cur[8];
+    FE a[8], b[8];
+    uint32_t seg[8];
+    for (uint i = 0; i < 8; i++) {
+        cur[i] = JPoint{ states[base + i].X, states[base + i].Y, states[base + i].Z };
+        a[i] = states[base + i].a;
+        b[i] = states[base + i].b;
+        seg[i] = states[base + i].seg;
+    }
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
-        // Restart on infinity instead of dying: a thread that breaks
-        // here would stay at infinity for every later launch.
-        while (j_is_inf(cur)) {
-            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
-                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
-            uint64_t s = splitmix64(state).value;
-            if (s == 0) s = 1;
-            cur = make_start(s, g, target);
-            a = fe_from_u64(s);
-            b = fe_from_u64(s);
-            seg++;
-        }
-        // One inversion per step: this affine x serves both the
-        // distinguished-point test and the partition below. A point
-        // produced by the previous step is tested here, before it is
-        // advanced, so the post-step point needs no second inversion.
-        FE x = affine_x(cur);
-        if (is_distinguished(x, kBits)) {
-            uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-            if (idx < stagingCapacity) {
-                FE zinv = fe_inv(cur.Z);
-                FE ay = fe_mul(cur.Y, fe_mul(fe_sq(zinv), zinv));
-                staging[idx].x = x;
-                staging[idx].y = ay;
-                staging[idx].a = a;
-                staging[idx].b = b;
+        // Restart infinities first so every Z below is nonzero.
+        for (uint i = 0; i < 8; i++) {
+            while (j_is_inf(cur[i])) {
+                RestartResult r = make_restart(seed, base + i, seg[i], gx, gy, qx, qy);
+                cur[i] = r.p; a[i] = r.a; b[i] = r.b; seg[i] = r.seg;
             }
-            // Restart from a fresh deterministic start and let the
-            // next iteration compute its x (sacrificing one step).
-            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
-                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
-            uint64_t s = splitmix64(state).value;
-            if (s == 0) s = 1;
-            cur = make_start(s, g, target);
-            a = fe_from_u64(s);
-            b = fe_from_u64(s);
-            seg++;
-            continue;
         }
-        // x mod 3 from the affine x: x = sum c[i] * 2^(32i); 2^32 ≡ 1 (mod 3).
-        uint32_t mod3 = 0;
-        for (int i = 0; i < 3; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
-        if (mod3 == 0) {
-            cur = j_add_affine(cur, gx, gy);
-            a = mn_add_one(a);
-        } else if (mod3 == 1) {
-            cur = j_add_affine(cur, qx, qy);
-            b = mn_add_one(b);
-        } else {
-            cur = j_double(cur);
-            a = mn_double(a);
-            b = mn_double(b);
+        // Montgomery batch inversion of the eight Z values.
+        FE pref[8], suff[8];
+        pref[0] = cur[0].Z;
+        for (uint i = 1; i < 8; i++) pref[i] = fe_mul(pref[i - 1], cur[i].Z);
+        suff[7] = cur[7].Z;
+        for (int i = 6; i >= 0; i--) suff[i] = fe_mul(suff[i + 1], cur[i].Z);
+        FE invTotal = fe_inv(pref[7]);
+        FE zinv[8], zinv2[8], x[8];
+        for (uint i = 0; i < 8; i++) {
+            FE prefEx = (i == 0) ? fe_one() : pref[i - 1];
+            FE suffEx = (i == 7) ? fe_one() : suff[i + 1];
+            zinv[i] = fe_mul(fe_mul(invTotal, prefEx), suffEx);
+            zinv2[i] = fe_sq(zinv[i]);
+            x[i] = fe_mul(cur[i].X, zinv2[i]);
         }
-    }
-    states[gid].X = cur.X;
-    states[gid].Y = cur.Y;
-    states[gid].Z = cur.Z;
-    states[gid].a = a;
-    states[gid].b = b;
-    states[gid].seg = seg;
-}
-
-// Batch-inversion walk: one threadgroup step at a time. All threadgroup
-// members' Z values are inverted together with one Fermat inversion and
-// parallel prefix/suffix scans, so per-step cost is ~2 extra field muls
-// plus barriers instead of a ~158-mul inversion per thread.
-kernel void walk_batch(device WalkState* states [[buffer(0)]],
-                       device const uint32_t* gLimbs [[buffer(1)]],
-                       device const uint32_t* qLimbs [[buffer(2)]],
-                       device DPEntry* staging [[buffer(3)]],
-                       device atomic_uint* counter [[buffer(4)]],
-                       constant uint64_t& seed [[buffer(5)]],
-                       constant uint32_t& stepsPerLaunch [[buffer(6)]],
-                       constant uint32_t& kBits [[buffer(7)]],
-                       constant uint32_t& stagingCapacity [[buffer(8)]],
-                       constant uint32_t& tgSize [[buffer(9)]],
-                       uint gid [[thread_position_in_grid]],
-                       uint tid [[thread_position_in_threadgroup]]) {
-    FE gx, gy, qx, qy;
-    for (int i = 0; i < 3; i++) {
-        gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
-        qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
-    }
-    JPoint cur = JPoint{ states[gid].X, states[gid].Y, states[gid].Z };
-    FE a = states[gid].a;
-    FE b = states[gid].b;
-    uint32_t seg = states[gid].seg;
-
-    threadgroup FE zs[256], pref[256], suff[256];
-    threadgroup FE invTotal;
-
-    for (uint32_t step = 0; step < stepsPerLaunch; step++) {
-        // Restart on infinity without skipping the threadgroup
-        // barriers below (a `continue` here would hang the group).
-        // make_start is only ever infinity when Q == -G, which
-        // runMetalRho rejects, so this terminates immediately.
-        while (j_is_inf(cur)) {
-            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
-                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
-            uint64_t s = splitmix64(state).value;
-            if (s == 0) s = 1;
-            cur = make_start(s, j_from_affine(gx, gy), j_from_affine(qx, qy));
-            a = fe_from_u64(s);
-            b = fe_from_u64(s);
-            seg++;
-        }
-        // Batch-invert every member's Z (Montgomery's trick).
-        zs[tid] = cur.Z;
-        pref[tid] = zs[tid];
-        suff[tid] = zs[tid];
-        // Inclusive scans. Two barriers per iteration: one so all
-        // reads see the previous iteration's writes, one so all
-        // reads in this iteration complete before any write. (A
-        // single barrier between read and write would let a fast
-        // thread's next read race a slow thread's previous write.)
-        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        for (uint32_t offset = 1; offset < tgSize; offset <<= 1) {
-            FE addend = (tid >= offset) ? pref[tid - offset] : fe_one();
-            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            if (tid >= offset) pref[tid] = fe_mul(pref[tid], addend);
-            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        }
-        for (uint32_t offset = 1; offset < tgSize; offset <<= 1) {
-            FE addend = (tid + offset < tgSize) ? suff[tid + offset] : fe_one();
-            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            if (tid + offset < tgSize) suff[tid] = fe_mul(suff[tid], addend);
-            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        }
-        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        if (tid == 0) invTotal = fe_inv(pref[tgSize - 1]);
-        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        FE prefEx = (tid == 0) ? fe_one() : pref[tid - 1];
-        FE suffEx = (tid + 1 == tgSize) ? fe_one() : suff[tid + 1];
-        FE zinv = fe_mul(fe_mul(invTotal, prefEx), suffEx);
-        FE zinv2 = fe_sq(zinv);
-        FE x = fe_mul(cur.X, zinv2);
-
-        if (is_distinguished(x, kBits)) {
-            uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-            if (idx < stagingCapacity) {
-                FE ay = fe_mul(cur.Y, fe_mul(zinv2, zinv));
-                staging[idx].x = x;
-                staging[idx].y = ay;
-                staging[idx].a = a;
-                staging[idx].b = b;
+        for (uint i = 0; i < 8; i++) {
+            if (is_distinguished(x[i], kBits)) {
+                uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+                if (idx < stagingCapacity) {
+                    staging[idx].x = x[i];
+                    staging[idx].y = fe_mul(cur[i].Y, fe_mul(zinv2[i], zinv[i]));
+                    staging[idx].a = a[i];
+                    staging[idx].b = b[i];
+                }
+                RestartResult r = make_restart(seed, base + i, seg[i], gx, gy, qx, qy);
+                cur[i] = r.p; a[i] = r.a; b[i] = r.b; seg[i] = r.seg;
+                continue;
             }
-            uint64_t state = seed ^ (uint64_t(gid + 1) * 0x9E3779B97F4A7C15ull)
-                             ^ (uint64_t(seg + 1) * 0xD1B54A32D192ED03ull);
-            uint64_t s = splitmix64(state).value;
-            if (s == 0) s = 1;
-            cur = make_start(s, j_from_affine(gx, gy), j_from_affine(qx, qy));
-            a = fe_from_u64(s);
-            b = fe_from_u64(s);
-            seg++;
-            continue;
-        }
-        uint32_t mod3 = 0;
-        for (int i = 0; i < 3; i++) mod3 = (mod3 + (x.c[i] % 3u)) % 3u;
-        if (mod3 == 0) {
-            cur = j_add_affine(cur, gx, gy);
-            a = mn_add_one(a);
-        } else if (mod3 == 1) {
-            cur = j_add_affine(cur, qx, qy);
-            b = mn_add_one(b);
-        } else {
-            cur = j_double(cur);
-            a = mn_double(a);
-            b = mn_double(b);
+            uint32_t mod3 = 0;
+            for (int j = 0; j < 3; j++) mod3 = (mod3 + (x[i].c[j] % 3u)) % 3u;
+            if (mod3 == 0) {
+                cur[i] = j_add_affine(cur[i], gx, gy);
+                a[i] = mn_add_one(a[i]);
+            } else if (mod3 == 1) {
+                cur[i] = j_add_affine(cur[i], qx, qy);
+                b[i] = mn_add_one(b[i]);
+            } else {
+                cur[i] = j_double(cur[i]);
+                a[i] = mn_double(a[i]);
+                b[i] = mn_double(b[i]);
+            }
         }
     }
-    states[gid].X = cur.X;
-    states[gid].Y = cur.Y;
-    states[gid].Z = cur.Z;
-    states[gid].a = a;
-    states[gid].b = b;
-    states[gid].seg = seg;
+    for (uint i = 0; i < 8; i++) {
+        states[base + i].X = cur[i].X;
+        states[base + i].Y = cur[i].Y;
+        states[base + i].Z = cur[i].Z;
+        states[base + i].a = a[i];
+        states[base + i].b = b[i];
+        states[base + i].seg = seg[i];
+    }
 }

@@ -132,18 +132,9 @@ func runSelfTest() throws {
     print("Collision solve: PASS")
     try gpuTestWalkInvariant(gpu, threads: 8192, steps: 256, secret: 1)
     print("GPU walk representation invariant: PASS")
-    // Group 128 = 4 warps: a single-warp (32) test runs lockstep and
-    // cannot expose the scan-barrier race fixed in walk_batch.
-    try gpuTestWalkInvariant(gpu, threads: 128, steps: 256, useBatch: true, groupSize: 128)
-    print("GPU walk_batch representation invariant (group 128): PASS")
     let dpTarget = AffinePoint.scalarMul(UInt64(987654321), AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY))
-    try gpuTestDPStaging(gpu, target: dpTarget, threads: 256, steps: 256, kBits: 8, launches: 100,
-                         useBatch: true, groupSize: 128)
-    print("GPU walk_batch DP staging: PASS")
-    try gpuTestDPStaging(gpu, target: dpTarget, threads: 128, steps: 256, kBits: 8, launches: 100,
-                         useBatch: false)
+    try gpuTestDPStaging(gpu, target: dpTarget, threads: 128, steps: 256, kBits: 8, launches: 100)
     print("GPU walk DP staging: PASS")
-    try gpuTestBatchDeterminism(gpu)
 }
 
 let (flags, values) = parseArgs(CommandLine.arguments)
@@ -161,9 +152,7 @@ if flags.contains("--dp-staging-test") {
                              threads: Int(values["--threads"] ?? "256") ?? 256,
                              steps: Int(values["--steps"] ?? "256") ?? 256,
                              kBits: Int(values["--k"] ?? "8") ?? 8,
-                             launches: Int(values["--launches"] ?? "100") ?? 100,
-                             useBatch: !flags.contains("--no-batch"),
-                             groupSize: Int(values["--group"] ?? "128") ?? 128)
+                             launches: Int(values["--launches"] ?? "100") ?? 100)
         print("DP staging test: PASS")
     } catch {
         fputs("DP STAGING TEST FAILED: \(error)\n", stderr)
@@ -190,14 +179,10 @@ if flags.contains("--small") {
         if let v = values["--steps"] { config.stepsPerLaunch = Int(v) ?? config.stepsPerLaunch }
         if let v = values["--k"] { config.kBits = Int(v) ?? config.kBits }
         if let v = values["--seed"] { config.seed = UInt64(v) ?? config.seed }
-        if flags.contains("--batch") {
-            config.useBatch = true
-            if let v = values["--group"] { config.groupSize = Int(v) ?? config.groupSize }
-        }
         let secret: UInt64 = UInt64(values["--secret"] ?? "123456789") ?? 123456789
         let t0 = Date()
         let r = try runSmallRho(gpu: gpu, secret: secret, config: config)
-        print("small rho (\(config.useBatch ? "batch" : "single"), secret=\(secret)): found x=\(r.found) in \(r.steps) steps, \(r.launches) launches, \(r.dps) distinguished points, \(String(format: "%.3fs", Date().timeIntervalSince(t0)))")
+        print("small rho (secret=\(secret)): found x=\(r.found) in \(r.steps) steps, \(r.launches) launches, \(r.dps) distinguished points, \(String(format: "%.3fs", Date().timeIntervalSince(t0)))")
         precondition(r.found == secret, "wrong secret")
     } catch {
         fputs("SMALL FAILED: \(error)\n", stderr)
@@ -239,9 +224,6 @@ do {
     if let v = values["--seed"] { config.seed = UInt64(v) ?? config.seed }
     if let v = values["--max-launches"] { config.maxLaunches = Int(v) ?? config.maxLaunches }
     if let v = values["--progress-every"] { config.progressEvery = Int(v) ?? config.progressEvery }
-    if let v = values["--group"] { config.groupSize = Int(v) ?? config.groupSize }
-    if flags.contains("--batch") { config.useBatch = true }
-    if flags.contains("--no-batch") { config.useBatch = false }
     if let v = values["--checkpoint"] { config.checkpointPath = v }
     if let v = values["--resume"] { config.checkpointPath = v; config.resume = true }
     if let v = values["--checkpoint-every"] { config.checkpointEveryLaunches = Int(v) ?? config.checkpointEveryLaunches }
