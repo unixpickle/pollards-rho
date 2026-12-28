@@ -78,7 +78,7 @@ public struct JPoint {
         return JPoint(x: x3, y: y3, z: FE.mulSmall(FE.mul(p.y, p.z), 2))
     }
 
-    /// General addition (add-2007-bl), as in the Go reference.
+    /// General addition (add-2007-bl).
     public static func add(_ p: JPoint, _ q: JPoint) -> JPoint {
         if p.isInfinity { return q }
         if q.isInfinity { return p }

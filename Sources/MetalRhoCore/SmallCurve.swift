@@ -1,6 +1,6 @@
 import Foundation
 
-/// Small test curve, mirroring the Go reference: y^2 = x^3 + x + 9 over
+/// Small test curve: y^2 = x^3 + x + 9 over
 /// F_p, p = 2^40 + 15 (41 bits). Full group order N = 471 * q with q
 /// prime; rho is run in the order-q subgroup. Used to exercise the GPU
 /// walk end-to-end (expected ~48k steps) in seconds instead of hours.
@@ -115,7 +115,7 @@ public struct SmallPoint: Equatable, CustomStringConvertible {
             x += 1
         }
     }
-    /// Generator of the order-q subgroup, as in the Go reference.
+    /// Generator of the order-q subgroup.
     public static func generator() -> SmallPoint {
         var start: UInt64 = 1
         while true {
