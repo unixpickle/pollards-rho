@@ -557,47 +557,49 @@ kernel void walk(device WalkState* states [[buffer(0)]],
                 cur[i] = r.p; a[i] = r.a; b[i] = r.b; seg[i] = r.seg;
             }
         }
-        // Montgomery batch inversion of the sixteen Z values.
-        FE pref[16], suff[16];
+        // Montgomery batch inversion of the sixteen Z values, with
+        // a prefix-only scan: build pref[] forward, then walk
+        // backward carrying the running suffix product, converting
+        // and stepping each walk as its inverse comes out. Same
+        // 4*16 - 2 muls as prefix+suffix arrays, but only pref[]
+        // (plus scalars) stays live.
+        FE pref[16];
         pref[0] = cur[0].Z;
         for (uint i = 1; i < 16; i++) pref[i] = fe_mul(pref[i - 1], cur[i].Z);
-        suff[15] = cur[15].Z;
-        for (int i = 14; i >= 0; i--) suff[i] = fe_mul(suff[i + 1], cur[i].Z);
         FE invTotal = fe_inv(pref[15]);
-        FE zinv[16], zinv2[16], x[16];
-        for (uint i = 0; i < 16; i++) {
+        FE suff = fe_one(); // product of Z[i+1..15] for the current i
+        for (int i = 15; i >= 0; i--) {
             FE prefEx = (i == 0) ? fe_one() : pref[i - 1];
-            FE suffEx = (i == 15) ? fe_one() : suff[i + 1];
-            zinv[i] = fe_mul(fe_mul(invTotal, prefEx), suffEx);
-            zinv2[i] = fe_sq(zinv[i]);
-            x[i] = fe_mul(cur[i].X, zinv2[i]);
-        }
-        for (uint i = 0; i < 16; i++) {
-            if (is_distinguished(x[i], kBits)) {
+            FE zinv = fe_mul(fe_mul(invTotal, prefEx), suff);
+            FE zinv2 = fe_sq(zinv);
+            FE x = fe_mul(cur[i].X, zinv2);
+            FE zi = cur[i].Z; // batch Z, before any restart below
+            if (is_distinguished(x, kBits)) {
                 uint32_t idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
                 if (idx < stagingCapacity) {
-                    staging[idx].x = x[i];
-                    staging[idx].y = fe_mul(cur[i].Y, fe_mul(zinv2[i], zinv[i]));
+                    staging[idx].x = x;
+                    staging[idx].y = fe_mul(cur[i].Y, fe_mul(zinv2, zinv));
                     staging[idx].a = a[i];
                     staging[idx].b = b[i];
                 }
                 RestartResult r = make_restart(seed, base + i, seg[i], gx, gy, qx, qy);
                 cur[i] = r.p; a[i] = r.a; b[i] = r.b; seg[i] = r.seg;
-                continue;
-            }
-            uint32_t mod3 = 0;
-            for (int j = 0; j < 3; j++) mod3 = (mod3 + (x[i].c[j] % 3u)) % 3u;
-            if (mod3 == 0) {
-                cur[i] = j_add_affine(cur[i], gx, gy);
-                a[i] = mn_add_one(a[i]);
-            } else if (mod3 == 1) {
-                cur[i] = j_add_affine(cur[i], qx, qy);
-                b[i] = mn_add_one(b[i]);
             } else {
-                cur[i] = j_double(cur[i]);
-                a[i] = mn_double(a[i]);
-                b[i] = mn_double(b[i]);
+                uint32_t mod3 = 0;
+                for (int j = 0; j < 3; j++) mod3 = (mod3 + (x.c[j] % 3u)) % 3u;
+                if (mod3 == 0) {
+                    cur[i] = j_add_affine(cur[i], gx, gy);
+                    a[i] = mn_add_one(a[i]);
+                } else if (mod3 == 1) {
+                    cur[i] = j_add_affine(cur[i], qx, qy);
+                    b[i] = mn_add_one(b[i]);
+                } else {
+                    cur[i] = j_double(cur[i]);
+                    a[i] = mn_double(a[i]);
+                    b[i] = mn_double(b[i]);
+                }
             }
+            suff = fe_mul(suff, zi);
         }
     }
     for (uint i = 0; i < 16; i++) {

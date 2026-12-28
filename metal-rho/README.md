@@ -73,8 +73,8 @@ e.g. `launch 40: 335544320 steps, ..., 51.2 Msteps/s, ETA median 4h 57m, mean 5h
 - Field arithmetic, Jacobian scalar multiplication, walk with
   distinguished points, host database, and verified collision
   solving are implemented and tested (`swift test`, `--selftest`).
-- Measured on an Apple M4 Pro (release, `k=20`): ~205 Msteps/s at
-  8192 threads and ~426 Msteps/s at 32768 threads. A full
+- Measured on an Apple M4 Pro (release, `k=20`): ~206 Msteps/s at
+  8192 threads and ~435 Msteps/s at 32768 threads. A full
   `√(πn/4) ≈ 9.7×10¹¹`-step solve is expected to take ~79 minutes
   at the 32768-thread rate.
 - **Completed solve:** the Dec 25, 2026 ecdlp-80 challenge was
