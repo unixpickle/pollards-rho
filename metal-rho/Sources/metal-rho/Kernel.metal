@@ -116,7 +116,9 @@ FE fe_reduce5(uint32_t t[5]) {
         r.c[i] = uint32_t(v & 0xFFFFFFFFu);
         add = v >> 32;
     }
-    while (fe_ge_p(r)) r = fe_sub_p(r);
+    // r < 2^80 + 2^28 here, so one subtraction of p (leaving a
+    // value < 2^28 + 65 < p) always suffices.
+    if (fe_ge_p(r)) r = fe_sub_p(r);
     return r;
 }
 
@@ -146,7 +148,30 @@ FE fe_mul(FE a, FE b) {
     return fe_reduce5(t);
 }
 
+// Double a reduced element. 2a < 2p, so one subtraction of p
+// suffices to reduce.
+FE fe_double(FE a) {
+    FE r; uint64_t carry = 0;
+    for (int i = 0; i < 3; i++) {
+        uint64_t v = uint64_t(a.c[i]) * 2u + carry;
+        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
+        carry = v >> 32;
+    }
+    if (fe_ge_p(r)) r = fe_sub_p(r);
+    return r;
+}
+
 FE fe_mul_small(FE a, uint32_t k) {
+    // Every call site uses k in {2, 3, 4, 8} on a reduced input, so
+    // build those from doubling (each step reduced, hence a single
+    // subtraction suffices) instead of a general multiply.
+    switch (k) {
+    case 1: return a;
+    case 2: return fe_double(a);
+    case 3: return fe_add(a, fe_double(a));
+    case 4: return fe_double(fe_double(a));
+    case 8: return fe_double(fe_double(fe_double(a)));
+    }
     FE r; uint64_t carry = 0;
     for (int i = 0; i < 3; i++) {
         uint64_t v = uint64_t(a.c[i]) * uint64_t(k) + carry;
@@ -163,7 +188,37 @@ FE fe_mul_small(FE a, uint32_t k) {
     return r;
 }
 
-FE fe_sq(FE a) { return fe_mul(a, a); }
+// Square with only the six distinct limb products (p02 etc. appear
+// twice by symmetry), instead of fe_mul's nine. Same diagonal
+// overflow-counting accumulation and reduction as fe_mul.
+FE fe_sq(FE a) {
+    uint64_t p00 = uint64_t(a.c[0]) * uint64_t(a.c[0]);
+    uint64_t p01 = uint64_t(a.c[0]) * uint64_t(a.c[1]);
+    uint64_t p02 = uint64_t(a.c[0]) * uint64_t(a.c[2]);
+    uint64_t p11 = uint64_t(a.c[1]) * uint64_t(a.c[1]);
+    uint64_t p12 = uint64_t(a.c[1]) * uint64_t(a.c[2]);
+    uint64_t p22 = uint64_t(a.c[2]) * uint64_t(a.c[2]);
+    uint64_t acc[5], ovf[5];
+    acc[0] = p00; ovf[0] = 0;
+    acc[1] = 2 * p01; ovf[1] = (acc[1] < p01) ? 1 : 0;
+    acc[2] = p11; ovf[2] = 0;
+    for (int rep = 0; rep < 2; rep++) {
+        uint64_t before = acc[2];
+        acc[2] += p02;
+        if (acc[2] < before) ovf[2]++;
+    }
+    acc[3] = 2 * p12; ovf[3] = (acc[3] < p12) ? 1 : 0;
+    acc[4] = p22; ovf[4] = 0;
+    uint32_t t[5];
+    uint64_t carryIn = 0;
+    for (int k = 0; k < 5; k++) {
+        uint64_t lowSum = (acc[k] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+        t[k] = uint32_t(lowSum & 0xFFFFFFFFull);
+        carryIn = ovf[k] * 0x100000000ull + (acc[k] >> 32) + (carryIn >> 32)
+                + (lowSum >> 32);
+    }
+    return fe_reduce5(t);
+}
 
 // The w-bit window of `exp` starting at bit `bitPos` (LSB = bit 0).
 uint32_t exp_window(FE exp, int bitPos) {
@@ -284,7 +339,7 @@ JPoint j_from_affine(FE x, FE y) { return JPoint{ x, y, fe_one() }; }
 
 /// Add an affine point (Z = 1), specialized from j_add with Z2 = 1:
 /// u1 = X1, u2 = X2*Z1^2, s1 = Y1, s2 = Y2*Z1^3, z3 = 2*Z1*H.
-/// About 9 field muls vs. 16 for the generic addition.
+/// 11 field muls vs. 16 for the generic addition.
 JPoint j_add_affine(JPoint p, FE qx, FE qy) {
     if (j_is_inf(p)) return j_from_affine(qx, qy);
     FE z1z1 = fe_sq(p.Z);
