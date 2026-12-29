@@ -1,6 +1,12 @@
 import Foundation
 import MetalRhoCore
 
+// Flush stdout on every print: when stdout is redirected to a file
+// (e.g. by scripts/watch_daily.py), C stdio otherwise block-buffers
+// progress lines in 4 KiB chunks, so the log stays empty for a long
+// time even while the solve is running.
+setvbuf(stdout, nil, _IONBF, 0)
+
 let usage = """
 Usage: metal-rho [--selftest] [--q <hex>] [--threads N] [--steps N] [--k N]
                  [--seed N] [--max-launches N] [--bench <seconds>]
