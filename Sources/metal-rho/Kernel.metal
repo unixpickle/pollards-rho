@@ -87,13 +87,13 @@ FE fe_sub(FE a, FE b) {
 // p once if needed. After the first fold the value is < 2^87 (the
 // high part is < 2^80, times 65), so the second fold leaves a value
 // < 2^80 + 2^29, which needs at most one subtraction of p.
-FE fe_reduce5(uint32_t t[5]) {
+FE fe_reduce5(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) {
     // Split at 2^80: limb 2 straddles the boundary and limb 3
     // contributes its low half to high limb 0, etc.
-    uint32_t lows[3] = { t[0], t[1], t[2] & 0xFFFFu };
-    uint32_t highs[3] = { (t[2] >> 16) | ((t[3] & 0xFFFFu) << 16),
-                          (t[3] >> 16) | ((t[4] & 0xFFFFu) << 16),
-                          t[4] >> 16 };
+    uint32_t lows[3] = { t0, t1, t2 & 0xFFFFu };
+    uint32_t highs[3] = { (t2 >> 16) | ((t3 & 0xFFFFu) << 16),
+                          (t3 >> 16) | ((t4 & 0xFFFFu) << 16),
+                          t4 >> 16 };
     uint32_t u[4];
     uint64_t carry = 0;
     for (int i = 0; i < 3; i++) {
@@ -123,29 +123,55 @@ FE fe_reduce5(uint32_t t[5]) {
 }
 
 FE fe_mul(FE a, FE b) {
+    // Fully unrolled: nine limb products, then the five diagonal
+    // accumulations and carry propagation written out (no loops, no
+    // bounds checks, no array indexing). The compiler does not unroll
+    // the loop form of this, leaving a single `mul` inside nested
+    // loops with runtime bounds checks and stack spills; written out,
+    // the nine products are explicit and the function inlines.
     // Diagonal accumulation with overflow counting: each diagonal has
     // at most three products < 2^64, so a uint64 accumulator wraps at
     // most twice; counting wraps gives the exact sum as
     // ovf * 2^64 + acc. Inputs are reduced, so c[2] < 2^16 and the
     // final diagonal cannot carry out of limb 4.
+    uint64_t p00 = uint64_t(a.c[0]) * uint64_t(b.c[0]);
+    uint64_t p01 = uint64_t(a.c[0]) * uint64_t(b.c[1]);
+    uint64_t p02 = uint64_t(a.c[0]) * uint64_t(b.c[2]);
+    uint64_t p10 = uint64_t(a.c[1]) * uint64_t(b.c[0]);
+    uint64_t p11 = uint64_t(a.c[1]) * uint64_t(b.c[1]);
+    uint64_t p12 = uint64_t(a.c[1]) * uint64_t(b.c[2]);
+    uint64_t p20 = uint64_t(a.c[2]) * uint64_t(b.c[0]);
+    uint64_t p21 = uint64_t(a.c[2]) * uint64_t(b.c[1]);
+    uint64_t p22 = uint64_t(a.c[2]) * uint64_t(b.c[2]);
     uint32_t t[5];
-    uint64_t carryIn = 0;
-    for (int k = 0; k < 5; k++) {
-        uint64_t acc = 0, ovf = 0;
-        for (int i = k - 2; i <= k; i++) {
-            if (i < 0 || i > 2) continue;
-            int j = k - i;
-            if (j < 0 || j > 2) continue;
-            uint64_t before = acc;
-            acc += uint64_t(a.c[i]) * uint64_t(b.c[j]);
-            if (acc < before) ovf++;
-        }
-        uint64_t lowSum = (acc & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-        t[k] = uint32_t(lowSum & 0xFFFFFFFFull);
-        carryIn = ovf * 0x100000000ull + (acc >> 32) + (carryIn >> 32)
-                + (lowSum >> 32);
-    }
-    return fe_reduce5(t);
+    // k=0: acc=p00, ovf=0, carryIn=0
+    uint64_t lowSum = p00 & 0xFFFFFFFFull;
+    t[0] = uint32_t(lowSum);
+    uint64_t carryIn = (p00 >> 32) + (lowSum >> 32);
+    // k=1: acc=p01+p10
+    uint64_t acc1 = p01 + p10;
+    uint64_t ovf1 = (acc1 < p01) ? 1 : 0;
+    lowSum = (acc1 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    t[1] = uint32_t(lowSum & 0xFFFFFFFFull);
+    carryIn = ovf1 * 0x100000000ull + (acc1 >> 32) + (carryIn >> 32) + (lowSum >> 32);
+    // k=2: acc=p11+p02+p20
+    uint64_t acc2 = p11;
+    uint64_t ovf2 = 0;
+    uint64_t before = acc2; acc2 += p02; if (acc2 < before) ovf2++;
+    before = acc2; acc2 += p20; if (acc2 < before) ovf2++;
+    lowSum = (acc2 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    t[2] = uint32_t(lowSum & 0xFFFFFFFFull);
+    carryIn = ovf2 * 0x100000000ull + (acc2 >> 32) + (carryIn >> 32) + (lowSum >> 32);
+    // k=3: acc=p12+p21
+    uint64_t acc3 = p12 + p21;
+    uint64_t ovf3 = (acc3 < p12) ? 1 : 0;
+    lowSum = (acc3 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    t[3] = uint32_t(lowSum & 0xFFFFFFFFull);
+    carryIn = ovf3 * 0x100000000ull + (acc3 >> 32) + (carryIn >> 32) + (lowSum >> 32);
+    // k=4: acc=p22, ovf=0
+    lowSum = (p22 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    t[4] = uint32_t(lowSum & 0xFFFFFFFFull);
+    return fe_reduce5(t[0], t[1], t[2], t[3], t[4]);
 }
 
 // Double a reduced element. 2a < 2p, so one subtraction of p
@@ -202,22 +228,26 @@ FE fe_sq(FE a) {
     acc[0] = p00; ovf[0] = 0;
     acc[1] = 2 * p01; ovf[1] = (acc[1] < p01) ? 1 : 0;
     acc[2] = p11; ovf[2] = 0;
-    for (int rep = 0; rep < 2; rep++) {
-        uint64_t before = acc[2];
-        acc[2] += p02;
-        if (acc[2] < before) ovf[2]++;
-    }
+    { uint64_t before = acc[2]; acc[2] += p02; if (acc[2] < before) ovf[2]++; }
+    { uint64_t before = acc[2]; acc[2] += p02; if (acc[2] < before) ovf[2]++; }
     acc[3] = 2 * p12; ovf[3] = (acc[3] < p12) ? 1 : 0;
     acc[4] = p22; ovf[4] = 0;
-    uint32_t t[5];
-    uint64_t carryIn = 0;
-    for (int k = 0; k < 5; k++) {
-        uint64_t lowSum = (acc[k] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-        t[k] = uint32_t(lowSum & 0xFFFFFFFFull);
-        carryIn = ovf[k] * 0x100000000ull + (acc[k] >> 32) + (carryIn >> 32)
-                + (lowSum >> 32);
-    }
-    return fe_reduce5(t);
+    // Carry propagation written out (no loop, no array indexing).
+    uint64_t lowSum = acc[0] & 0xFFFFFFFFull;
+    uint32_t t0 = uint32_t(lowSum);
+    uint64_t carryIn = (acc[0] >> 32) + (lowSum >> 32);
+    lowSum = (acc[1] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    uint32_t t1 = uint32_t(lowSum & 0xFFFFFFFFull);
+    carryIn = ovf[1] * 0x100000000ull + (acc[1] >> 32) + (carryIn >> 32) + (lowSum >> 32);
+    lowSum = (acc[2] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    uint32_t t2 = uint32_t(lowSum & 0xFFFFFFFFull);
+    carryIn = ovf[2] * 0x100000000ull + (acc[2] >> 32) + (carryIn >> 32) + (lowSum >> 32);
+    lowSum = (acc[3] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    uint32_t t3 = uint32_t(lowSum & 0xFFFFFFFFull);
+    carryIn = ovf[3] * 0x100000000ull + (acc[3] >> 32) + (carryIn >> 32) + (lowSum >> 32);
+    lowSum = (acc[4] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
+    uint32_t t4 = uint32_t(lowSum & 0xFFFFFFFFull);
+    return fe_reduce5(t0, t1, t2, t3, t4);
 }
 
 // The w-bit window of `exp` starting at bit `bitPos` (LSB = bit 0).
