@@ -147,15 +147,17 @@ def solve_and_submit(ch, state, args):
                         elapsed_s = float(m.group(1))
                 else:
                     time.sleep(1)
-        # Drain any remaining output.
-        for line in tail:
-            print(line, end="", flush=True)
-            m = re.search(r"FOUND x = 0x([0-9a-fA-F]+)", line)
-            if m:
-                found = m.group(1)
-            m = re.search(r"elapsed: ([\d.]+)s", line)
-            if m:
-                elapsed_s = float(m.group(1))
+            # Drain any remaining output. Must stay inside the
+            # `with open(log_path) as tail:` block: iterating a closed
+            # file raises ValueError and skips verification/submission.
+            for line in tail:
+                print(line, end="", flush=True)
+                m = re.search(r"FOUND x = 0x([0-9a-fA-F]+)", line)
+                if m:
+                    found = m.group(1)
+                m = re.search(r"elapsed: ([\d.]+)s", line)
+                if m:
+                    elapsed_s = float(m.group(1))
     if proc.returncode != 0 or not found:
         log(f"round {round_}: solver exited {proc.returncode} "
             f"without FOUND; will retry on next poll")
