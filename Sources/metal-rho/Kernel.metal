@@ -5,8 +5,8 @@ using namespace metal;
 // first). The host oracle (MetalRhoCore.FE) still uses base-2^16 limbs;
 // the host packs/unpacks at the GPU boundary. Metal has no 128-bit
 // integer type, but a product of two 32-bit limbs fits in uint64, so
-// fe_mul needs only nine limb products (see the overflow-counting
-// diagonal accumulation there).
+// fe_mul needs only nine limb products (see the hi/lo diagonal
+// accumulation there).
 struct FE {
     uint32_t c[3];
 };
@@ -32,52 +32,54 @@ bool fe_eq(FE a, FE b) {
     return true;
 }
 bool fe_ge_p(FE a) {
-    for (int i = 2; i >= 0; i--) {
-        if (a.c[i] != P_LIMBS[i]) return a.c[i] > P_LIMBS[i];
-    }
-    return true;
+    if (a.c[2] != P_LIMBS[2]) return a.c[2] > P_LIMBS[2];
+    if (a.c[1] != P_LIMBS[1]) return a.c[1] > P_LIMBS[1];
+    return a.c[0] >= P_LIMBS[0];
 }
 FE fe_sub_p(FE a) {
-    FE r = a; uint64_t borrow = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(r.c[i]) - uint64_t(P_LIMBS[i]) - borrow;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        borrow = v >> 63;
-    }
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) - uint64_t(P_LIMBS[0]);
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) - uint64_t(P_LIMBS[1]) - (v0 >> 63);
+    r.c[1] = uint32_t(v1);
+    r.c[2] = uint32_t(uint64_t(a.c[2]) - uint64_t(P_LIMBS[2]) - (v1 >> 63));
     return r;
 }
 
 FE fe_add(FE a, FE b) {
-    FE r; uint64_t carry = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(a.c[i]) + uint64_t(b.c[i]) + carry;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        carry = v >> 32;
-    }
-    // Canonical inputs are < 2^80, so the sum is < 2^81 and no carry
-    // out of limb 2 occurs; the loop below reduces it mod p.
-    (void)carry;
-    while (fe_ge_p(r)) r = fe_sub_p(r);
+    // Unrolled over the three limbs (no loop, no bounds checks).
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) + uint64_t(b.c[0]);
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) + uint64_t(b.c[1]) + (v0 >> 32);
+    r.c[1] = uint32_t(v1);
+    uint64_t v2 = uint64_t(a.c[2]) + uint64_t(b.c[2]) + (v1 >> 32);
+    r.c[2] = uint32_t(v2);
+    // Canonical inputs are < p, so the sum is < 2p and no carry out
+    // of limb 2 occurs; one subtraction of p reduces it.
+    (void)v2;
+    if (fe_ge_p(r)) r = fe_sub_p(r);
     return r;
 }
 
 FE fe_sub(FE a, FE b) {
-    FE r; uint64_t borrow = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(a.c[i]) - uint64_t(b.c[i]) - borrow;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        borrow = v >> 63;
-    }
-    if (borrow != 0) {
+    // Unrolled over the three limbs (no loops, no bounds checks).
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) - uint64_t(b.c[0]);
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) - uint64_t(b.c[1]) - (v0 >> 63);
+    r.c[1] = uint32_t(v1);
+    uint64_t v2 = uint64_t(a.c[2]) - uint64_t(b.c[2]) - (v1 >> 63);
+    r.c[2] = uint32_t(v2);
+    if ((v2 >> 63) != 0) {
         // r == a - b + 2^96 (mod 2^96); want a - b + p, so add p
         // (propagating carries) and drop any carry out of limb 2
         // (that carry is 2^96 ≡ 0 here).
-        uint64_t carry = 0;
-        for (int i = 0; i < 3; i++) {
-            uint64_t v = uint64_t(r.c[i]) + uint64_t(P_LIMBS[i]) + carry;
-            r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-            carry = v >> 32;
-        }
+        uint64_t w0 = uint64_t(r.c[0]) + uint64_t(P_LIMBS[0]);
+        r.c[0] = uint32_t(w0);
+        uint64_t w1 = uint64_t(r.c[1]) + uint64_t(P_LIMBS[1]) + (w0 >> 32);
+        r.c[1] = uint32_t(w1);
+        r.c[2] = uint32_t(uint64_t(r.c[2]) + uint64_t(P_LIMBS[2]) + (w1 >> 32));
     }
     return r;
 }
@@ -88,34 +90,38 @@ FE fe_sub(FE a, FE b) {
 // high part is < 2^80, times 65), so the second fold leaves a value
 // < 2^80 + 2^29, which needs at most one subtraction of p.
 FE fe_reduce5(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) {
+    // Unrolled over the three limbs with scalar locals (no arrays,
+    // no loops): this runs once per fe_mul/fe_sq, so the loop form
+    // left every reduction doing dynamic-GEP local-memory traffic.
     // Split at 2^80: limb 2 straddles the boundary and limb 3
     // contributes its low half to high limb 0, etc.
-    uint32_t lows[3] = { t0, t1, t2 & 0xFFFFu };
-    uint32_t highs[3] = { (t2 >> 16) | ((t3 & 0xFFFFu) << 16),
-                          (t3 >> 16) | ((t4 & 0xFFFFu) << 16),
-                          t4 >> 16 };
-    uint32_t u[4];
-    uint64_t carry = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(lows[i]) + 65ull * uint64_t(highs[i]) + carry;
-        u[i] = uint32_t(v & 0xFFFFFFFFu);
-        carry = v >> 32;
-    }
-    u[3] = uint32_t(carry); // <= 65
-    uint32_t high2 = (u[2] >> 16) + (u[3] << 16);
+    uint32_t low0 = t0;
+    uint32_t low1 = t1;
+    uint32_t low2 = t2 & 0xFFFFu;
+    uint32_t hi0 = (t2 >> 16) | ((t3 & 0xFFFFu) << 16);
+    uint32_t hi1 = (t3 >> 16) | ((t4 & 0xFFFFu) << 16);
+    uint32_t hi2 = t4 >> 16;
+    uint64_t v0 = uint64_t(low0) + 65ull * uint64_t(hi0);
+    uint32_t u0 = uint32_t(v0);
+    uint64_t v1 = uint64_t(low1) + 65ull * uint64_t(hi1) + (v0 >> 32);
+    uint32_t u1 = uint32_t(v1);
+    uint64_t v2 = uint64_t(low2) + 65ull * uint64_t(hi2) + (v1 >> 32);
+    uint32_t u2 = uint32_t(v2);
+    uint32_t carry = uint32_t(v2 >> 32); // <= 65
+    uint32_t high2 = (u2 >> 16) + (carry << 16);
     FE r;
-    r.c[0] = u[0];
-    r.c[1] = u[1];
-    r.c[2] = u[2] & 0xFFFFu;
+    r.c[0] = u0;
+    r.c[1] = u1;
+    r.c[2] = u2 & 0xFFFFu;
     // 2^80 * high2 ≡ 65 * high2 as a plain small integer: add it
     // starting at limb 0, then reduce mod p (at most a couple of
     // subtractions, since the sum is < 2^80 + 2^23).
     uint64_t add = 65ull * uint64_t(high2);
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(r.c[i]) + add;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        add = v >> 32;
-    }
+    uint64_t w0 = uint64_t(r.c[0]) + add;
+    r.c[0] = uint32_t(w0);
+    uint64_t w1 = uint64_t(r.c[1]) + (w0 >> 32);
+    r.c[1] = uint32_t(w1);
+    r.c[2] = uint32_t(uint64_t(r.c[2]) + (w1 >> 32));
     // r < 2^80 + 2^28 here, so one subtraction of p (leaving a
     // value < 2^28 + 65 < p) always suffices.
     if (fe_ge_p(r)) r = fe_sub_p(r);
@@ -129,11 +135,9 @@ FE fe_mul(FE a, FE b) {
     // the loop form of this, leaving a single `mul` inside nested
     // loops with runtime bounds checks and stack spills; written out,
     // the nine products are explicit and the function inlines.
-    // Diagonal accumulation with overflow counting: each diagonal has
-    // at most three products < 2^64, so a uint64 accumulator wraps at
-    // most twice; counting wraps gives the exact sum as
-    // ovf * 2^64 + acc. Inputs are reduced, so c[2] < 2^16 and the
-    // final diagonal cannot carry out of limb 4.
+    // Diagonals are accumulated by hi/lo split (see below); inputs
+    // are reduced, so c[2] < 2^16 and the final diagonal cannot
+    // carry out of limb 4.
     uint64_t p00 = uint64_t(a.c[0]) * uint64_t(b.c[0]);
     uint64_t p01 = uint64_t(a.c[0]) * uint64_t(b.c[1]);
     uint64_t p02 = uint64_t(a.c[0]) * uint64_t(b.c[2]);
@@ -143,46 +147,48 @@ FE fe_mul(FE a, FE b) {
     uint64_t p20 = uint64_t(a.c[2]) * uint64_t(b.c[0]);
     uint64_t p21 = uint64_t(a.c[2]) * uint64_t(b.c[1]);
     uint64_t p22 = uint64_t(a.c[2]) * uint64_t(b.c[2]);
-    uint32_t t[5];
-    // k=0: acc=p00, ovf=0, carryIn=0
-    uint64_t lowSum = p00 & 0xFFFFFFFFull;
-    t[0] = uint32_t(lowSum);
-    uint64_t carryIn = (p00 >> 32) + (lowSum >> 32);
-    // k=1: acc=p01+p10
-    uint64_t acc1 = p01 + p10;
-    uint64_t ovf1 = (acc1 < p01) ? 1 : 0;
-    lowSum = (acc1 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    t[1] = uint32_t(lowSum & 0xFFFFFFFFull);
-    carryIn = ovf1 * 0x100000000ull + (acc1 >> 32) + (carryIn >> 32) + (lowSum >> 32);
-    // k=2: acc=p11+p02+p20
-    uint64_t acc2 = p11;
-    uint64_t ovf2 = 0;
-    uint64_t before = acc2; acc2 += p02; if (acc2 < before) ovf2++;
-    before = acc2; acc2 += p20; if (acc2 < before) ovf2++;
-    lowSum = (acc2 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    t[2] = uint32_t(lowSum & 0xFFFFFFFFull);
-    carryIn = ovf2 * 0x100000000ull + (acc2 >> 32) + (carryIn >> 32) + (lowSum >> 32);
-    // k=3: acc=p12+p21
-    uint64_t acc3 = p12 + p21;
-    uint64_t ovf3 = (acc3 < p12) ? 1 : 0;
-    lowSum = (acc3 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    t[3] = uint32_t(lowSum & 0xFFFFFFFFull);
-    carryIn = ovf3 * 0x100000000ull + (acc3 >> 32) + (carryIn >> 32) + (lowSum >> 32);
-    // k=4: acc=p22, ovf=0
-    lowSum = (p22 & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    t[4] = uint32_t(lowSum & 0xFFFFFFFFull);
-    return fe_reduce5(t[0], t[1], t[2], t[3], t[4]);
+    // Diagonal accumulation via hi/lo split: each diagonal D_k is
+    // kept as hi_k * 2^32 + lo_k, summing the low and high halves
+    // of the products separately. Each sum fits in a uint64 (at
+    // most three 32-bit halves), so no overflow counting or
+    // comparisons are needed. Carry propagation then folds the
+    // hi parts into the next limb exactly as before.
+    uint64_t lo0 = p00 & 0xFFFFFFFFull;
+    uint64_t hi0 = p00 >> 32;
+    uint64_t lo1 = (p01 & 0xFFFFFFFFull) + (p10 & 0xFFFFFFFFull);
+    uint64_t hi1 = (p01 >> 32) + (p10 >> 32);
+    uint64_t lo2 = (p11 & 0xFFFFFFFFull) + (p02 & 0xFFFFFFFFull)
+                 + (p20 & 0xFFFFFFFFull);
+    uint64_t hi2 = (p11 >> 32) + (p02 >> 32) + (p20 >> 32);
+    uint64_t lo3 = (p12 & 0xFFFFFFFFull) + (p21 & 0xFFFFFFFFull);
+    uint64_t hi3 = (p12 >> 32) + (p21 >> 32);
+    uint64_t lo4 = p22 & 0xFFFFFFFFull;
+    uint64_t s0 = lo0;
+    uint64_t carry = hi0 + (s0 >> 32);
+    uint64_t s1 = lo1 + carry;
+    carry = hi1 + (s1 >> 32);
+    uint64_t s2 = lo2 + carry;
+    carry = hi2 + (s2 >> 32);
+    uint64_t s3 = lo3 + carry;
+    carry = hi3 + (s3 >> 32);
+    // The final carry (hi4 + (s4 >> 32)) is 0: the product is
+    // < 2^160, so it fits in the five limbs exactly.
+    uint64_t s4 = lo4 + carry;
+    return fe_reduce5(uint32_t(s0), uint32_t(s1), uint32_t(s2),
+                      uint32_t(s3), uint32_t(s4));
 }
 
 // Double a reduced element. 2a < 2p, so one subtraction of p
 // suffices to reduce.
 FE fe_double(FE a) {
-    FE r; uint64_t carry = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(a.c[i]) * 2u + carry;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        carry = v >> 32;
-    }
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) * 2u;
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) * 2u + (v0 >> 32);
+    r.c[1] = uint32_t(v1);
+    uint64_t v2 = uint64_t(a.c[2]) * 2u + (v1 >> 32);
+    r.c[2] = uint32_t(v2);
+    // 2a < 2p, so one subtraction of p suffices to reduce.
     if (fe_ge_p(r)) r = fe_sub_p(r);
     return r;
 }
@@ -198,12 +204,14 @@ FE fe_mul_small(FE a, uint32_t k) {
     case 4: return fe_double(fe_double(a));
     case 8: return fe_double(fe_double(fe_double(a)));
     }
-    FE r; uint64_t carry = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(a.c[i]) * uint64_t(k) + carry;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        carry = v >> 32;
-    }
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) * uint64_t(k);
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) * uint64_t(k) + (v0 >> 32);
+    r.c[1] = uint32_t(v1);
+    uint64_t v2 = uint64_t(a.c[2]) * uint64_t(k) + (v1 >> 32);
+    r.c[2] = uint32_t(v2);
+    uint64_t carry = v2 >> 32;
     // carry * 2^96 ≡ carry * 65 * 2^16 (only reached for k <= 8, so
     // carry <= 8 and the fold is a single small addition).
     if (carry != 0) {
@@ -215,8 +223,8 @@ FE fe_mul_small(FE a, uint32_t k) {
 }
 
 // Square with only the six distinct limb products (p02 etc. appear
-// twice by symmetry), instead of fe_mul's nine. Same diagonal
-// overflow-counting accumulation and reduction as fe_mul.
+// twice by symmetry), instead of fe_mul's nine. Same hi/lo diagonal
+// accumulation and reduction as fe_mul.
 FE fe_sq(FE a) {
     uint64_t p00 = uint64_t(a.c[0]) * uint64_t(a.c[0]);
     uint64_t p01 = uint64_t(a.c[0]) * uint64_t(a.c[1]);
@@ -224,30 +232,30 @@ FE fe_sq(FE a) {
     uint64_t p11 = uint64_t(a.c[1]) * uint64_t(a.c[1]);
     uint64_t p12 = uint64_t(a.c[1]) * uint64_t(a.c[2]);
     uint64_t p22 = uint64_t(a.c[2]) * uint64_t(a.c[2]);
-    uint64_t acc[5], ovf[5];
-    acc[0] = p00; ovf[0] = 0;
-    acc[1] = 2 * p01; ovf[1] = (acc[1] < p01) ? 1 : 0;
-    acc[2] = p11; ovf[2] = 0;
-    { uint64_t before = acc[2]; acc[2] += p02; if (acc[2] < before) ovf[2]++; }
-    { uint64_t before = acc[2]; acc[2] += p02; if (acc[2] < before) ovf[2]++; }
-    acc[3] = 2 * p12; ovf[3] = (acc[3] < p12) ? 1 : 0;
-    acc[4] = p22; ovf[4] = 0;
-    // Carry propagation written out (no loop, no array indexing).
-    uint64_t lowSum = acc[0] & 0xFFFFFFFFull;
-    uint32_t t0 = uint32_t(lowSum);
-    uint64_t carryIn = (acc[0] >> 32) + (lowSum >> 32);
-    lowSum = (acc[1] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    uint32_t t1 = uint32_t(lowSum & 0xFFFFFFFFull);
-    carryIn = ovf[1] * 0x100000000ull + (acc[1] >> 32) + (carryIn >> 32) + (lowSum >> 32);
-    lowSum = (acc[2] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    uint32_t t2 = uint32_t(lowSum & 0xFFFFFFFFull);
-    carryIn = ovf[2] * 0x100000000ull + (acc[2] >> 32) + (carryIn >> 32) + (lowSum >> 32);
-    lowSum = (acc[3] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    uint32_t t3 = uint32_t(lowSum & 0xFFFFFFFFull);
-    carryIn = ovf[3] * 0x100000000ull + (acc[3] >> 32) + (carryIn >> 32) + (lowSum >> 32);
-    lowSum = (acc[4] & 0xFFFFFFFFull) + (carryIn & 0xFFFFFFFFull);
-    uint32_t t4 = uint32_t(lowSum & 0xFFFFFFFFull);
-    return fe_reduce5(t0, t1, t2, t3, t4);
+    // Hi/lo diagonal accumulation as in fe_mul: D1 = 2*p01 and
+    // D2 = p11 + 2*p02 split the low/high halves first, then carry
+    // propagation folds the high halves into the next limb.
+    uint64_t lo0 = p00 & 0xFFFFFFFFull;
+    uint64_t hi0 = p00 >> 32;
+    uint64_t lo1 = 2 * (p01 & 0xFFFFFFFFull);
+    uint64_t hi1 = 2 * (p01 >> 32);
+    uint64_t lo2 = (p11 & 0xFFFFFFFFull) + 2 * (p02 & 0xFFFFFFFFull);
+    uint64_t hi2 = (p11 >> 32) + 2 * (p02 >> 32);
+    uint64_t lo3 = 2 * (p12 & 0xFFFFFFFFull);
+    uint64_t hi3 = 2 * (p12 >> 32);
+    uint64_t lo4 = p22 & 0xFFFFFFFFull;
+    uint64_t s0 = lo0;
+    uint64_t carry = hi0 + (s0 >> 32);
+    uint64_t s1 = lo1 + carry;
+    carry = hi1 + (s1 >> 32);
+    uint64_t s2 = lo2 + carry;
+    carry = hi2 + (s2 >> 32);
+    uint64_t s3 = lo3 + carry;
+    carry = hi3 + (s3 >> 32);
+    // The final carry is 0: the square is < 2^160.
+    uint64_t s4 = lo4 + carry;
+    return fe_reduce5(uint32_t(s0), uint32_t(s1), uint32_t(s2),
+                      uint32_t(s3), uint32_t(s4));
 }
 
 // The w-bit window of `exp` starting at bit `bitPos` (LSB = bit 0).
@@ -287,38 +295,39 @@ FE fe_inv(FE a) {
 
 // ---- mod-n coefficient arithmetic (add 1 / double only) ----
 bool mn_ge_n(FE a) {
-    for (int i = 2; i >= 0; i--) {
-        if (a.c[i] != N_LIMBS[i]) return a.c[i] > N_LIMBS[i];
-    }
-    return true;
+    if (a.c[2] != N_LIMBS[2]) return a.c[2] > N_LIMBS[2];
+    if (a.c[1] != N_LIMBS[1]) return a.c[1] > N_LIMBS[1];
+    return a.c[0] >= N_LIMBS[0];
 }
 FE mn_sub_n(FE a) {
-    FE r = a; uint64_t borrow = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(r.c[i]) - uint64_t(N_LIMBS[i]) - borrow;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        borrow = v >> 63;
-    }
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) - uint64_t(N_LIMBS[0]);
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) - uint64_t(N_LIMBS[1]) - (v0 >> 63);
+    r.c[1] = uint32_t(v1);
+    r.c[2] = uint32_t(uint64_t(a.c[2]) - uint64_t(N_LIMBS[2]) - (v1 >> 63));
     return r;
 }
 FE mn_add_one(FE a) {
-    FE r = a; uint64_t carry = 1;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(r.c[i]) + carry;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        carry = v >> 32;
-    }
-    if (carry != 0 || mn_ge_n(r)) r = mn_sub_n(r);
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) + 1u;
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) + (v0 >> 32);
+    r.c[1] = uint32_t(v1);
+    uint64_t v2 = uint64_t(a.c[2]) + (v1 >> 32);
+    r.c[2] = uint32_t(v2);
+    if ((v2 >> 32) != 0 || mn_ge_n(r)) r = mn_sub_n(r);
     return r;
 }
 FE mn_double(FE a) {
-    FE r; uint64_t carry = 0;
-    for (int i = 0; i < 3; i++) {
-        uint64_t v = uint64_t(a.c[i]) * 2u + carry;
-        r.c[i] = uint32_t(v & 0xFFFFFFFFu);
-        carry = v >> 32;
-    }
-    if (carry != 0 || mn_ge_n(r)) r = mn_sub_n(r);
+    FE r;
+    uint64_t v0 = uint64_t(a.c[0]) * 2u;
+    r.c[0] = uint32_t(v0);
+    uint64_t v1 = uint64_t(a.c[1]) * 2u + (v0 >> 32);
+    r.c[1] = uint32_t(v1);
+    uint64_t v2 = uint64_t(a.c[2]) * 2u + (v1 >> 32);
+    r.c[2] = uint32_t(v2);
+    if ((v2 >> 32) != 0 || mn_ge_n(r)) r = mn_sub_n(r);
     return r;
 }
 
@@ -333,8 +342,9 @@ JPoint j_double(JPoint p) {
     FE delta = fe_sq(p.Z);
     FE gamma = fe_sq(p.Y);
     FE beta = fe_mul(p.X, gamma);
-    // alpha = 3*X^2 + a*Z^4 with a = -3
-    FE alpha = fe_sub(fe_mul_small(fe_sq(p.X), 3), fe_mul_small(fe_sq(delta), 3));
+    // alpha = 3*X^2 + a*Z^4 with a = -3, factored to one small
+    // multiply instead of two.
+    FE alpha = fe_mul_small(fe_sub(fe_sq(p.X), fe_sq(delta)), 3);
     FE x3 = fe_sub(fe_sq(alpha), fe_mul_small(beta, 8));
     FE y3 = fe_sub(fe_mul(alpha, fe_sub(fe_mul_small(beta, 4), x3)),
                    fe_mul_small(fe_sq(gamma), 8));
@@ -549,10 +559,12 @@ bool is_distinguished(FE x, uint32_t k) {
     return true;
 }
 
-// Eight walks per thread: each step batch-inverts the eight Z values
-// with Montgomery's trick (prefix/suffix products, one fe_inv of the
-// product), instead of one fe_inv per walk. No threadgroup barriers
-// are needed -- the batch is entirely within one thread.
+// One hundred twenty-eight walks per thread: each step batch-inverts the
+// one hundred twenty-eight
+// Z values with Montgomery's trick (prefix/suffix products, one
+// fe_inv of the product), instead of one fe_inv per walk. No
+// threadgroup barriers are needed -- the batch is entirely within
+// one thread.
 kernel void walk(device WalkState* states [[buffer(0)]],
                  device const uint32_t* gLimbs [[buffer(1)]],
                  device const uint32_t* qLimbs [[buffer(2)]],
@@ -568,11 +580,11 @@ kernel void walk(device WalkState* states [[buffer(0)]],
         gx.c[i] = gLimbs[i]; gy.c[i] = gLimbs[3 + i];
         qx.c[i] = qLimbs[i]; qy.c[i] = qLimbs[3 + i];
     }
-    const uint base = gid * 16;
-    JPoint cur[16];
-    FE a[16], b[16];
-    uint32_t seg[16];
-    for (uint i = 0; i < 16; i++) {
+    const uint base = gid * 128;
+    JPoint cur[128];
+    FE a[128], b[128];
+    uint32_t seg[128];
+    for (uint i = 0; i < 128; i++) {
         cur[i] = JPoint{ states[base + i].X, states[base + i].Y, states[base + i].Z };
         a[i] = states[base + i].a;
         b[i] = states[base + i].b;
@@ -581,24 +593,24 @@ kernel void walk(device WalkState* states [[buffer(0)]],
 
     for (uint32_t step = 0; step < stepsPerLaunch; step++) {
         // Restart infinities first so every Z below is nonzero.
-        for (uint i = 0; i < 16; i++) {
+        for (uint i = 0; i < 128; i++) {
             while (j_is_inf(cur[i])) {
                 RestartResult r = make_restart(seed, base + i, seg[i], gx, gy, qx, qy);
                 cur[i] = r.p; a[i] = r.a; b[i] = r.b; seg[i] = r.seg;
             }
         }
-        // Montgomery batch inversion of the sixteen Z values, with
+        // Montgomery batch inversion of the one hundred twenty-eight Z values, with
         // a prefix-only scan: build pref[] forward, then walk
         // backward carrying the running suffix product, converting
         // and stepping each walk as its inverse comes out. Same
-        // 4*16 - 2 muls as prefix+suffix arrays, but only pref[]
+        // 2*128 - 2 muls as prefix+suffix arrays, but only pref[]
         // (plus scalars) stays live.
-        FE pref[16];
+        FE pref[128];
         pref[0] = cur[0].Z;
-        for (uint i = 1; i < 16; i++) pref[i] = fe_mul(pref[i - 1], cur[i].Z);
-        FE invTotal = fe_inv(pref[15]);
-        FE suff = fe_one(); // product of Z[i+1..15] for the current i
-        for (int i = 15; i >= 0; i--) {
+        for (uint i = 1; i < 128; i++) pref[i] = fe_mul(pref[i - 1], cur[i].Z);
+        FE invTotal = fe_inv(pref[127]);
+        FE suff = fe_one(); // product of Z[i+1..127] for the current i
+        for (int i = 127; i >= 0; i--) {
             FE prefEx = (i == 0) ? fe_one() : pref[i - 1];
             FE zinv = fe_mul(fe_mul(invTotal, prefEx), suff);
             FE zinv2 = fe_sq(zinv);
@@ -632,7 +644,7 @@ kernel void walk(device WalkState* states [[buffer(0)]],
             suff = fe_mul(suff, zi);
         }
     }
-    for (uint i = 0; i < 16; i++) {
+    for (uint i = 0; i < 128; i++) {
         states[base + i].X = cur[i].X;
         states[base + i].Y = cur[i].Y;
         states[base + i].Z = cur[i].Z;

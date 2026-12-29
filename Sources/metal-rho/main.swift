@@ -136,10 +136,15 @@ func runSelfTest() throws {
     let solved = solveCollision((a: plantedA1, b: b1), (a: a2, b: b2))
     precondition(solved == ModN(UInt64(secret)), "synthetic collision solve failed")
     print("Collision solve: PASS")
-    try gpuTestWalkInvariant(gpu, threads: 8192, steps: 256, secret: 1)
+    // 1024 threads x 128 walks = 131k walks, the same total the
+    // 16-walks-per-thread test covered; host verification dominates.
+    try gpuTestWalkInvariant(gpu, threads: 1024, steps: 256, secret: 1)
     print("GPU walk representation invariant: PASS")
     let dpTarget = AffinePoint.scalarMul(UInt64(987654321), AffinePoint(x: MetalRhoCore.generatorX, y: MetalRhoCore.generatorY))
-    try gpuTestDPStaging(gpu, target: dpTarget, threads: 128, steps: 256, kBits: 8, launches: 100)
+    // 12 launches at 128 walks/thread stages ~200k distinguished
+    // points, comparable to the old 100-launch/16-walk test; the
+    // host-side verification is the slow part of this test.
+    try gpuTestDPStaging(gpu, target: dpTarget, threads: 128, steps: 256, kBits: 8, launches: 12)
     print("GPU walk DP staging: PASS")
 }
 

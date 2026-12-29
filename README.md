@@ -16,13 +16,12 @@ cofactor 1). See `PLAN.md` for the design.
   host oracle for the 2⁴⁰ demo curve.
 - `Sources/metal-rho/Kernel.metal` — the walk kernels: Jacobian
   points, distinguished-point staging to a shared ring. `walk`
-  runs 16 walks per thread and computes their affine `x` once per
+  runs 128 walks per thread and computes their affine `x` once per
   step (shared between the distinguished-point test and the
   `x mod 3` partition) via Montgomery batch inversion of the
-  sixteen `Z` values (one Fermat inversion per step for all
-  sixteen, prefix-only scan with a backward pass carrying a
-  running suffix scalar), using specialized affine additions
-  for `G`/`Q`.
+  128 `Z` values (one Fermat inversion per step for all 128,
+  prefix-only scan with a backward pass carrying a running suffix
+  scalar), using specialized affine additions for `G`/`Q`.
 - `Sources/metal-rho/SmallKernel.metal` — the same kernels for the
   2⁴⁰ demo curve (`--small`), where a full solve runs in
   ~0.1 s and can be exercised end-to-end in debug builds.
@@ -94,10 +93,10 @@ State and per-round logs live in `.daily-watch/` (gitignored).
 - Field arithmetic, Jacobian scalar multiplication, walk with
   distinguished points, host database, and verified collision
   solving are implemented and tested (`swift test`, `--selftest`).
-- Measured on an Apple M4 Pro (release, `k=20`): ~205 Msteps/s at
-  8192 threads, ~408 Msteps/s at 16384 threads, and ~435 Msteps/s
+- Measured on an Apple M4 Pro (release, `k=20`): ~230 Msteps/s at
+  8192 threads, ~458 Msteps/s at 16384 threads, and ~482 Msteps/s
   at 32768 threads. A full `√(πn/4) ≈ 9.7×10¹¹`-step solve is
-  expected to take ~37 minutes at the 32768-thread rate.
+  expected to take ~33 minutes at the 32768-thread rate.
 - **Completed solves:** the Dec 25, 2026 ecdlp-80 challenge was
   solved in 664,738,463,744 steps, 79,243 launches, and 13,115.9 s
   of GPU time and submitted as `unixpickle` (rank 6 that day).
