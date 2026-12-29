@@ -264,7 +264,9 @@ func gpuTestAddAffine(_ gpu: GPU) throws {
 // MARK: - Distinguished-point rho runner
 
 struct RhoConfig {
-    var threads: Int = 1024
+    // 32768 threads was the best measured throughput (~482 Msteps/s
+    // at 256 steps/launch, k=20, 128 walks/thread).
+    var threads: Int = 32768
     var stepsPerLaunch: Int = 256
     var kBits: Int = 20
     var seed: UInt64 = 0xC0FFEE
